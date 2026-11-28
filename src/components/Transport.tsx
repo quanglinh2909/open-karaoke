@@ -2,7 +2,7 @@ import { useRef } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, errorText } from "../lib/api";
 import { formatTime } from "../lib/music";
-import { trimRange, useStore } from "../lib/store";
+import { cutRanges, trimRange, useStore } from "../lib/store";
 import { Mic, MicOff, Pause, Play, Rewind } from "./Icons";
 
 /** Mic on/off: when off, the mic is not heard, recorded, drawn or scored. */
@@ -85,7 +85,9 @@ export function Transport() {
   const seek = useRef<HTMLDivElement>(null);
 
   const ratio = duration > 0 ? Math.min(1, pos / duration) : 0;
-  const trim = trimRange({ song: useStore((s) => s.song), duration });
+  const song = useStore((s) => s.song);
+  const trim = trimRange({ song, duration });
+  const cuts = cutRanges({ song });
   const tempo = info?.tempo ?? 1;
   const offset = userOffset;
 
@@ -125,6 +127,14 @@ export function Transport() {
             {/* Skipped parts (ads, talk) shaded out. */}
             {duration > 0 && trim.start > 0 && <div className="trim-cut" style={{ left: 0, width: `${(trim.start / duration) * 100}%` }} />}
             {duration > 0 && trim.end < duration && <div className="trim-cut" style={{ right: 0, width: `${((duration - trim.end) / duration) * 100}%` }} />}
+            {duration > 0 &&
+              cuts.map((c, i) => (
+                <div
+                  key={i}
+                  className="trim-cut"
+                  style={{ left: `${(c.start / duration) * 100}%`, width: `${(Math.max(0, Math.min(duration, c.end) - c.start) / duration) * 100}%` }}
+                />
+              ))}
           </div>
           {duration > 0 &&
             lines?.map((l, i) => {

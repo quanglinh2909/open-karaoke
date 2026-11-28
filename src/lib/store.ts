@@ -37,6 +37,9 @@ export interface SongState {
   /** Seconds skipped at the start and end of the recording (ads, talk), in
    * the original recording's time. */
   trim?: { start: number; end: number };
+  /** Passages skipped in the middle of the song (talk, a part the user
+   * doesn't sing), in the original recording's time, sorted. */
+  cuts?: { start: number; end: number }[];
   /** The original singer's melody, for the note bars (null until found). */
   melody?: MelodyNote[] | null;
   /** The song's beat, for counting in on it (null until found). */
@@ -140,6 +143,8 @@ interface Store {
   lyricsEditor: null | "edit" | "new";
   /** The page for choosing parts (harmony, original singer) by lyric line. */
   partsEditor: boolean;
+  /** Timing each word of a line by tapping along (the line's index), or null. */
+  wordTimer: number | null;
   lastRecording: string | null;
   /** Voice Lab transport, mirrored from ticks. */
   lab: { state: number; pos: number; len: number };
@@ -261,6 +266,7 @@ export const useStore = create<Store>((set, get) => ({
   settingsOpen: false,
   lyricsEditor: null,
   partsEditor: false,
+  wordTimer: null,
   lastRecording: null,
   lab: { state: 0, pos: 0, len: 0 },
   myPresets: loadList<MyPreset>(MY_PRESETS_KEY),
@@ -370,6 +376,21 @@ export function trimRange(s: Pick<Store, "song" | "duration"> = useStore.getStat
   return { start, end };
 }
 
+/** The song's skipped passages in playback seconds, sorted. */
+export function cutRanges(s: Pick<Store, "song"> = useStore.getState()): { start: number; end: number }[] {
+  const tempo = s.song?.info?.tempo || 1;
+  return (s.song?.cuts ?? []).map((c) => ({ start: c.start / tempo, end: c.end / tempo }));
+}
+
+/** Where playback was sent past a skipped passage (until it gets there). */
+let skippingTo: { to: number; at: number } | null = null;
+
+/** Past the skipped passage `pos` is in, else `pos`. */
+export function pastCuts(pos: number, s: Pick<Store, "song"> = useStore.getState()): number {
+  for (const c of cutRanges(s)) if (pos >= c.start && pos < c.end - 0.05) pos = c.end;
+  return pos;
+}
+
 export function handleTick(t: Tick) {
   clock.pos = t.pos;
   clock.at = performance.now();
@@ -390,6 +411,16 @@ export function handleTick(t: Tick) {
   // Past the trimmed end (an ad, an outro): stop as if the song had ended.
   const cut = !!s.song?.trim?.end && t.duration > 0 && t.pos >= trimRange({ song: s.song, duration: t.duration }).end - 0.05;
   if (cut && t.playing) void api.pause();
+  // Inside a skipped passage while playing: jump to its end (once; the
+  // ticks still show the old place for a moment after the seek).
+  if (skippingTo && (t.pos >= skippingTo.to - 0.1 || performance.now() - skippingTo.at > 1500)) skippingTo = null;
+  if (t.playing && !cut && !skippingTo && s.song?.cuts?.length) {
+    const to = pastCuts(t.pos, s);
+    if (to !== t.pos) {
+      skippingTo = { to, at: performance.now() };
+      void api.seek(Math.min(to, t.duration));
+    }
+  }
   const ended = t.ended || cut;
   if (s.ended !== ended) patch.ended = ended;
   if (s.recording !== t.recording) patch.recording = t.recording;

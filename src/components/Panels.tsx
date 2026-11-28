@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorText, onBackingProgress, type BackingStyle, type LyricCandidate } from "../lib/api";
-import { backingChoice, hasFixes, lyricIssues, loadVideo, startLyrics, onBackingChange, setBacking, songParts, lyricsBusy, lyricsPick, refitWithFixes, lyricsSearch, rememberLyricsSearch, rememberTransform, replaceLyrics, switchSource, switchToVocalRemover, transform } from "../lib/loader";
+import { backingChoice, dismissIssue, hasFixes, issueLine, lyricIssues, nudgeLine, loadVideo, startLyrics, onBackingChange, setBacking, songParts, lyricsBusy, lyricsPick, refitWithFixes, lyricsSearch, rememberLyricsSearch, rememberTransform, replaceLyrics, switchSource, switchToVocalRemover, transform } from "../lib/loader";
 import { formatTime, HARMONIES, keyName, NOTE_NAMES, SCALES } from "../lib/music";
 import { FX_PRESETS, SOUND_KEYS, TUNE_PRESETS, type Preset } from "../lib/presets";
-import { useStore, type MelodyLook, type Tab } from "../lib/store";
+import { songTime, useStore, type MelodyLook, type Tab } from "../lib/store";
+import { lineAt } from "../lib/lrc";
 import { songFromVideo } from "../lib/sources";
 import { cancelExport, startExport } from "../lib/exportJob";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
@@ -345,6 +346,7 @@ export function SongPanel() {
       <AidsGroup />
 
       <TrimGroup />
+      <CutsGroup />
 
       <VideoGroup />
 
@@ -482,6 +484,25 @@ function ExportVideo() {
           }}
         />
       </div>
+      <div className="ex-field">
+        <Slider
+          label="Giữ giọng ca sĩ gốc"
+          value={prefs.vocal ?? 0}
+          min={0}
+          max={100}
+          step={5}
+          format={(v) => (v < 1 ? "Không (karaoke)" : `${Math.round(v)}%`)}
+          left="Chỉ nhạc nền"
+          right="Như bản gốc"
+          reset={0}
+          onChange={(v) => change({ vocal: Math.round(v) })}
+        />
+        <p className="help ex-help">
+          {song?.info?.vocalRemoved
+            ? "Bài này chưa tách giọng bằng AI: phần giữ lại là cả bản nhạc gốc."
+            : "Trộn giọng ca sĩ đã tách vào video, đúng tông và nhịp độ đang chỉnh: để hát theo, hoặc làm bản có giọng hướng dẫn nhỏ."}
+        </p>
+      </div>
       {progress === null ? (
         <button className="btn primary" style={{ width: "100%", marginTop: 4 }} disabled={!ready || (backdrop === "image" && !image)} onClick={() => void startExport(orientation, style, backdrop)}>
           Xuất video
@@ -610,6 +631,19 @@ function LyricsGroup() {
         <button className="btn small" onClick={() => openEditor("new")} disabled={!has}>
           ＋ Dán lời mới
         </button>
+        <button
+          className="btn small span2"
+          disabled={!song.lyrics.lines?.length}
+          title="Gõ nhịp theo giọng hát để đặt lại giờ từng chữ của dòng đang hát (hoặc dòng sắp tới)"
+          onClick={() => {
+            const lines = song.lyrics.lines ?? [];
+            const t = songTime() * (song.info?.tempo ?? 1) - song.userOffset;
+            const li = Math.max(0, Math.min(lines.length - 1, lineAt(lines, t) < 0 ? 0 : lineAt(lines, t)));
+            useStore.getState().set({ wordTimer: li });
+          }}
+        >
+          ⏱ Chỉnh giờ từng chữ (dòng đang hát)
+        </button>
         {hasFixes() && (
           <button className="btn small span2" disabled={busy} onClick={() => refitWithFixes()}>
             ↻ Canh lại theo chữ đã sửa
@@ -691,21 +725,52 @@ function FitGroup() {
       {issues.length > 0 && (
         <div style={{ marginTop: 8 }}>
           <div className="help" style={{ marginBottom: 4 }}>
-            <b>Dòng cần kiểm tra</b> ({issues.length}): canh có thể sai. Bấm để nghe; sửa bằng ✎ Sửa lời hoặc thử Khớp kỹ.
+            <b>Dòng cần kiểm tra</b> ({issues.length}): canh có thể sai. Bấm để nghe. Chữ chạy sớm hay muộn thì nhích dòng đó; sai chữ thì ✎ Sửa lời; đúng rồi thì bấm ✓.
           </div>
-          {issues.map((it, k) => (
-            <button
-              key={k}
-              className="source"
-              onClick={() => void api.seek(Math.max(0, (it.start + song.userOffset - 1) / tempo))}
-              title={`Điểm canh ${it.score}`}
-            >
-              <div style={{ minWidth: 0 }}>
-                <div className="st">⚠ {it.text}</div>
-                <div className="sc">{formatTime(it.start)}</div>
+          {issues.map((it, k) => {
+            // Hear the line from a second before it.
+            const listen = (start: number) => {
+              void api.seek(Math.max(0, (start + song.userOffset - 1) / tempo));
+              void api.play();
+            };
+            const nudge = (dt: number) => {
+              const li = issueLine(it);
+              if (li < 0) return;
+              nudgeLine(li, dt);
+              listen(it.start + dt);
+            };
+            return (
+              <div key={`${it.text}-${k}`} style={{ marginBottom: 6 }}>
+                <button className="source" onClick={() => listen(it.start)} title={`Điểm canh ${it.score}`}>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="st">⚠ {it.text}</div>
+                    <div className="sc">{formatTime(it.start)}</div>
+                  </div>
+                </button>
+                <div className="row" style={{ gap: 6, marginTop: 4 }}>
+                  <button className="btn small" style={{ flex: 1 }} onClick={() => nudge(-0.1)} title="Chữ chạy muộn hơn giọng hát: cho cả dòng sớm lên 0,1 giây">
+                    ◀ Sớm hơn
+                  </button>
+                  <button className="btn small" style={{ flex: 1 }} onClick={() => nudge(0.1)} title="Chữ chạy trước giọng hát: cho cả dòng muộn lại 0,1 giây">
+                    Muộn hơn ▶
+                  </button>
+                  <button
+                    className="btn small"
+                    onClick={() => {
+                      const li = issueLine(it);
+                      if (li >= 0) useStore.getState().set({ wordTimer: li });
+                    }}
+                    title="Cả dòng đúng nhưng từng chữ lệch: gõ nhịp để đặt lại giờ từng chữ"
+                  >
+                    ⏱ Từng chữ
+                  </button>
+                  <button className="btn small" onClick={() => dismissIssue(it)} title="Dòng này đã đúng: bỏ cảnh báo">
+                    ✓ Đúng rồi
+                  </button>
+                </div>
               </div>
-            </button>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
@@ -947,6 +1012,70 @@ function TrimGroup() {
       )}
       <p className="help">
         Nghe tới chỗ hết quảng cáo đầu bài (hoặc chỗ quảng cáo cuối bài bắt đầu) rồi bấm <b>Tại đây</b>. Áp dụng cả khi xuất video.
+      </p>
+    </Group>
+  );
+}
+
+/** Passages skipped in the middle of the song: playback jumps over them. */
+function CutsGroup() {
+  const song = useStore((s) => s.song);
+  const pos = useStore((s) => s.pos);
+  const duration = useStore((s) => s.duration);
+  const patchSong = useStore((s) => s.patchSong);
+  if (!song?.info) return null;
+  const tempo = song.info.tempo || 1;
+  // Recording seconds, like the trim.
+  const length = duration * tempo;
+  const here = pos * tempo;
+  const cuts = song.cuts ?? [];
+  const save = (next: { start: number; end: number }[]) =>
+    patchSong({
+      cuts: next
+        .map((c) => ({ start: Math.max(0, Math.round(c.start)), end: Math.min(length, Math.round(c.end)) }))
+        .sort((a, b) => a.start - b.start),
+    });
+  const change = (i: number, c: Partial<{ start: number; end: number }>) => {
+    const next = cuts.map((x, k) => (k === i ? { ...x, ...c } : x));
+    // An edge moved past the other: keep at least a second.
+    const n = next[i];
+    if (c.start !== undefined && n.end < n.start + 1) n.end = n.start + 1;
+    if (c.end !== undefined && n.start > n.end - 1) n.start = n.end - 1;
+    save(next);
+  };
+  const edge = (value: number, set: (v: number) => void) => (
+    <div className="cut-edge">
+      <div className="stepper small">
+        <button onClick={() => set(value - 1)}>−</button>
+        <div className="val">{formatTime(value)}</div>
+        <button onClick={() => set(value + 1)}>+</button>
+      </div>
+      <button className="btn small" onClick={() => set(here)} title="Lấy đúng chỗ đang phát">
+        Tại đây
+      </button>
+    </div>
+  );
+  return (
+    <Group title="Bỏ qua đoạn giữa bài">
+      {cuts.map((c, i) => (
+        <div className="cut-row" key={i}>
+          <span className="kv-label">Đoạn {i + 1}</span>
+          {edge(c.start, (v) => change(i, { start: v }))}
+          <span className="cut-arrow">→</span>
+          {edge(c.end, (v) => change(i, { end: v }))}
+          <button className="icon-btn small" title="Bỏ đoạn này khỏi danh sách" onClick={() => save(cuts.filter((_, k) => k !== i))}>
+            ✕
+          </button>
+        </div>
+      ))}
+      <div className="kv-row">
+        <button className="btn small" onClick={() => save([...cuts, { start: here, end: Math.min(length, here + 10) }])}>
+          + Thêm đoạn bỏ qua từ {formatTime(here)}
+        </button>
+      </div>
+      <p className="help">
+        Khi phát tới đoạn đã chọn, bài nhảy qua luôn (đoạn nói chuyện giữa các bài, đoạn bạn không muốn hát). Bấm <b>Tại đây</b> ở chỗ đoạn
+        bắt đầu và chỗ nó kết thúc. Áp dụng cả khi xuất video (nhạc, video gốc và lời đều nối liền qua đoạn bỏ).
       </p>
     </Group>
   );

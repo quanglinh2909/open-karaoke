@@ -7,11 +7,48 @@ import { songSingers } from "./loader";
 import { FramePool } from "./framePool";
 import { drawer, drawShade, lyricBand, stillYuv, type LyricStyle } from "./lyricDraw";
 import { exportPrefs } from "./exportPrefs";
-import { useStore } from "./store";
+import { cutRanges, useStore } from "./store";
 import { VideoFrames } from "./videoFrames";
 
 export type Orientation = "landscape" | "portrait";
 export type { LyricStyle } from "./lyricDraw";
+
+/** The stretches an export keeps, as [from, to) frames of the rendered track. */
+type Segments = [number, number][];
+
+/**
+ * What an export keeps of a `total`-frame track at `sr`: between the trims
+ * (seconds at either end), minus the skipped passages (seconds of the
+ * track). The same rule as the backend's `kept_ranges`.
+ */
+export function keptSegments(total: number, sr: number, trimStart: number, trimEnd: number, cuts: { start: number; end: number }[]): Segments {
+  const at = (t: number) => Math.min(total, Math.round(Math.max(0, t) * sr));
+  const first = at(trimStart);
+  const last = Math.max(first, total - at(trimEnd));
+  const out: Segments = [];
+  let from = first;
+  for (const [a, b] of cuts.map((c) => [at(c.start), at(c.end)]).filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0])) {
+    if (a > from) out.push([from, Math.min(a, last)]);
+    from = Math.max(from, b);
+    if (from >= last) break;
+  }
+  if (from < last) out.push([from, last]);
+  const kept = out.filter(([a, b]) => b > a);
+  return kept.length ? kept : [[first, last]];
+}
+
+/** The export's clock: seconds into the video → seconds of the rendered track. */
+export function segmentClock(segments: Segments, sr: number): (t: number) => number {
+  return (t) => {
+    let left = t * sr;
+    for (const [a, b] of segments) {
+      if (left < b - a) return (a + left) / sr;
+      left -= b - a;
+    }
+    const [, b] = segments[segments.length - 1];
+    return (b + left) / sr;
+  };
+}
 
 /** Frames per second of the export being made (30, or 25 to export faster). */
 let FPS = 30;
@@ -67,16 +104,14 @@ export async function exportKaraokeVideo(
   }
 
   // ---- audio
-  const raw = await invoke<ArrayBuffer>("export_audio");
+  const raw = await invoke<ArrayBuffer>("export_audio", { vocal: exportVocal() });
   const sr = new DataView(raw).getUint32(0, true);
   const all = new Float32Array(raw, 4);
   // Only the part between the song's trims (no ads at either end).
   const trim = song.trim ?? { start: 0, end: 0 };
-  const samples = all.length / 2;
-  const first = Math.min(samples, Math.round((trim.start / tempo) * sr));
-  const last = Math.max(first, samples - Math.round((trim.end / tempo) * sr));
-  const pcm = all.subarray(first * 2, last * 2);
-  const skip = first / sr;
+  const segments = keptSegments(all.length / 2, sr, trim.start / tempo, trim.end / tempo, cutRanges());
+  const pcm = joinSegments(all, sr, segments);
+  const clock = segmentClock(segments, sr);
   const frames = pcm.length / 2;
   const duration = frames / sr;
 
@@ -191,7 +226,7 @@ export async function exportKaraokeVideo(
     const source = videoPath
       ? await VideoFrames.open(convertFileSrc(videoPath))
       : null;
-    source?.seek(skip * tempo);
+    source?.seek(clock(0) * tempo);
     try {
       for (let i = 0; i < total; i++) {
         if (cancelled()) {
@@ -200,7 +235,9 @@ export async function exportKaraokeVideo(
         }
         if (failure) throw failure;
         // Output time → recording time (the original video's and the lyrics' clock).
-        const at = (skip + i / FPS) * tempo;
+        const at = clock(i / FPS) * tempo;
+        // Past a skipped passage: decode from the keyframe before, not through it.
+        if (source && i > 0 && at - clock((i - 1) / FPS) * tempo > 1) source.seek(at);
         if (backdrop === "plain") paintAmbient(bg.getContext("2d")!, W, H, i / FPS);
         draw(at - offset, source ? await source.at(at) : null);
         const frame = new VideoFrame(canvas, {
@@ -235,6 +272,26 @@ export async function exportKaraokeVideo(
   }
 }
 
+/** The kept stretches of interleaved stereo `all`, joined; each join faded
+ * out and in over 15 ms so a cut doesn't click (as the backend does). */
+function joinSegments(all: Float32Array, sr: number, segments: Segments): Float32Array {
+  if (segments.length === 1) return all.subarray(segments[0][0] * 2, segments[0][1] * 2);
+  const fade = Math.max(1, Math.round(sr * 0.015));
+  const out = new Float32Array(segments.reduce((n, [a, b]) => n + (b - a), 0) * 2);
+  let o = 0;
+  segments.forEach(([a, b], k) => {
+    const n = b - a;
+    for (let i = 0; i < n; i++) {
+      let g = 1;
+      if (k > 0 && i < fade) g = i / fade;
+      if (k + 1 < segments.length && n - i <= fade) g = Math.min(g, (n - i - 1) / fade);
+      out[o++] = all[(a + i) * 2] * g;
+      out[o++] = all[(a + i) * 2 + 1] * g;
+    }
+  });
+  return out;
+}
+
 /** Key names for file names (ASCII: no ♯/♭). */
 const FILE_NOTES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
 
@@ -258,12 +315,20 @@ export function exportName(): string {
   ];
   const tempo = song.info?.tempo ?? 1;
   if (Math.abs(tempo - 1) > 0.001) parts.push(`${tempo > 1 ? "nhanh" : "chậm"} ${Math.round(tempo * 100)}%`);
+  const vocal = Math.round(exportVocal() * 100);
+  if (vocal > 0) parts.push(`giữ ${vocal}% giọng ca sĩ`);
   const who = song.meta.artist ? `${song.meta.artist} - ` : "";
   return `${who}${song.meta.title} (Karaoke - ${parts.join(", ")})`;
 }
 
 /** Where the export's picture comes from: the recording's video, the song's artwork, or the app's plain dark background. */
 export type Backdrop = "video" | "artwork" | "plain" | "image";
+
+/** How much of the original singer's vocal this song's video keeps (0–1). */
+export function exportVocal(): number {
+  const v = exportPrefs(useStore.getState().song?.meta.id).vocal ?? 0;
+  return Math.max(0, Math.min(100, v)) / 100;
+}
 
 /** This song's own background picture, if one was chosen. */
 export function exportImage(): string | null {
@@ -383,7 +448,7 @@ async function exportWithFfmpeg(
         headers: { "x-path": encodeURIComponent(part) },
       });
     }
-    const sound = await invoke<{ sampleRate: number; first: number; frames: number; hardware: boolean }>("video_ffmpeg_begin", {
+    const sound = await invoke<{ sampleRate: number; first: number; frames: number; segments: Segments; hardware: boolean }>("video_ffmpeg_begin", {
       path: part,
       width: W,
       height: H,
@@ -395,8 +460,10 @@ async function exportWithFfmpeg(
       // The first frame's moment in the recording (its video's clock).
       videoFrom: trim.start,
       tempo,
+      cuts: cutRanges().map((c) => [c.start, c.end]),
+      vocal: exportVocal(),
     });
-    const skip = sound.first / sound.sampleRate;
+    const clock = segmentClock(sound.segments, sound.sampleRate);
     const total = Math.ceil((sound.frames / sound.sampleRate) * FPS);
     onProgress(0.03);
     const canvas = new OffscreenCanvas(W, H);
@@ -407,7 +474,7 @@ async function exportWithFfmpeg(
     const singers = songSingers();
     const aids = singingAids();
     const draw = drawer(ctx, W, H, bg, font, accent, lines, song.meta.title, song.meta.artist, style, singers, aids);
-    const timeOf = (i: number) => (skip + i / FPS) * tempo - offset;
+    const timeOf = (i: number) => clock(i / FPS) * tempo - offset;
     // Frames drawn by several workers at once (the same drawing code and
     // fonts, checked), sent to ffmpeg in order; on the page if they can't.
     const probe = { font: `700 64px ${font}`, text: "Đây sẽ là lý do em ’ // ‿ Hey" };
@@ -480,13 +547,15 @@ async function exportFast(
   const measure = new OffscreenCanvas(1, 1).getContext("2d")!;
   measure.font = probe.font;
   const [sound, pool] = await Promise.all([
-    invoke<{ sampleRate: number; first: number; frames: number }>("video_fast_begin", {
+    invoke<{ sampleRate: number; first: number; frames: number; segments: Segments }>("video_fast_begin", {
       path: part,
       width: W,
       height: H,
       fps: FPS,
       trimStart: trim.start / tempo,
       trimEnd: trim.end / tempo,
+      cuts: cutRanges().map((c) => [c.start, c.end]),
+      vocal: exportVocal(),
     }),
     FramePool.start(
       Math.min(8, Math.max(2, (navigator.hardwareConcurrency || 4) - 1)),
@@ -501,9 +570,9 @@ async function exportFast(
     await invoke("video_fast_abort", { path: part }).catch(() => undefined);
     return null;
   }
-  const skip = sound.first / sound.sampleRate;
+  const clock = segmentClock(sound.segments, sound.sampleRate);
   const total = Math.ceil((sound.frames / sound.sampleRate) * FPS);
-  pool.retime((i) => (skip + i / FPS) * tempo - offset, total);
+  pool.retime((i) => clock(i / FPS) * tempo - offset, total);
   const unlisten = await listen<number>("export://fast", (e) => onProgress(0.2 + 0.79 * e.payload));
   try {
     let recorded = 0;

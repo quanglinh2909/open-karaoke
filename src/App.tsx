@@ -1,5 +1,6 @@
 import { LyricsEditor } from "./components/LyricsEditor";
 import { PartsEditor } from "./components/PartsEditor";
+import { WordTimer } from "./components/WordTimer";
 import { useEffect } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, onDownloadProgress, onTick } from "./lib/api";
@@ -138,7 +139,7 @@ function useShortcuts() {
       if (target.tagName === "SELECT" || target.tagName === "TEXTAREA" || target.isContentEditable) return;
       const s = useStore.getState();
       // The editor pages handle their own keys (Escape closes them).
-      if (s.lyricsEditor || s.partsEditor) return;
+      if (s.lyricsEditor || s.partsEditor || s.wordTimer !== null) return;
       if (s.view === "lab") {
         if (e.key === "Escape") {
           if (s.settingsOpen) s.set({ settingsOpen: false });
@@ -226,6 +227,7 @@ export default function App() {
       <Settings />
       <LyricsEditor />
       <PartsEditor />
+      <WordTimer />
       <ExportPill />
       <Toasts />
     </div>

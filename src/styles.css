@@ -2637,6 +2637,28 @@ select {
 }
 
 /* Song tab: a label, a control and a note on one line; buttons two by two. */
+.cut-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+}
+.cut-row .kv-label {
+  min-width: 52px;
+}
+.cut-edge {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.cut-row .stepper.small .val {
+  min-width: 44px;
+  text-align: center;
+}
+.cut-arrow {
+  opacity: 0.6;
+}
 .kv-row {
   display: grid;
   grid-template-columns: 58px auto 1fr;
@@ -2757,3 +2779,114 @@ select {
 .lite .lyric-line .ribbon .rb-dot {
   filter: none;
 }
+
+/* Timing a line word by word (WordTimer.tsx). */
+.word-timer {
+  width: min(640px, 94vw);
+}
+/* The timeline: a word per block, as long as it is sung. */
+.wt-lane {
+  position: relative;
+  height: 96px;
+  margin-top: 8px;
+  border-radius: 12px;
+  background: var(--raise);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+.wt-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.05);
+}
+.wt-tick.major {
+  background: rgba(255, 255, 255, 0.12);
+}
+.wt-tick span {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  font: 500 10px var(--font-ui);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.wt-block {
+  position: absolute;
+  top: 34px;
+  height: 46px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--line-2);
+  color: var(--text);
+  font: 700 15px var(--font-display);
+  cursor: grab;
+  overflow: visible;
+  transition: background 0.1s;
+}
+.wt-block span {
+  pointer-events: none;
+  white-space: nowrap;
+  padding: 0 4px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+}
+.wt-block:active {
+  cursor: grabbing;
+}
+.wt-block.sung {
+  background: rgba(255, 61, 127, 0.32);
+  border-color: rgba(255, 61, 127, 0.6);
+}
+.wt-block.next {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+/* Edges: wide grab areas, a bar showing where to pull. */
+.wt-edge {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 12px;
+  cursor: ew-resize;
+  z-index: 1;
+}
+.wt-edge.left {
+  left: -5px;
+}
+.wt-edge.right {
+  right: -5px;
+}
+.wt-edge::after {
+  content: "";
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 5px;
+  width: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.35);
+}
+.wt-edge:hover::after {
+  background: var(--accent);
+}
+.wt-head {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #fff;
+  box-shadow: 0 0 6px var(--accent);
+  pointer-events: none;
+}
+.wt-tap {
+  width: 100%;
+  margin-top: 14px;
+  padding: 18px;
+  font-size: 18px;
+}
+

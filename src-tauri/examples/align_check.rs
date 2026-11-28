@@ -73,6 +73,14 @@ fn main() {
     for penalty in penalties {
         println!("\n=== star penalty {penalty}");
         // GUIDED=1: as the app does with published line times.
+        if std::env::var_os("WINDOWS").is_some() {
+            let lrc: Vec<Option<f64>> = rows.iter().map(|r| Some(r.0)).collect();
+            let first = align_lines_with(&em, &lines, penalty).expect("align");
+            match open_karaoke_lib::audio::align::guide_windows(&first, &lrc) {
+                Some(w) => w.iter().zip(&rows).for_each(|(w, r)| println!("window {:7.2} {:?}  {}", r.0, w, r.2)),
+                None => println!("no windows"),
+            }
+        }
         let times = if std::env::var_os("GUIDED").is_some() {
             let lrc: Vec<Option<f64>> = rows.iter().map(|r| Some(r.0)).collect();
             open_karaoke_lib::audio::align::align_lines_guided(&em, &lines, &lrc, penalty).expect("align")

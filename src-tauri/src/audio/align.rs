@@ -157,9 +157,20 @@ pub fn align_lines_within(
     windows: &[Option<(f64, f64)>],
     star_penalty: f32,
 ) -> Result<Vec<Vec<Option<WordTime>>>, String> {
+    align_lines_slack(em, lines, windows, star_penalty, WINDOW_SLACK)
+}
+
+/// [`align_lines_within`] letting a line go `slack` seconds outside its window.
+fn align_lines_slack(
+    em: &Emissions,
+    lines: &[Vec<String>],
+    windows: &[Option<(f64, f64)>],
+    star_penalty: f32,
+    slack: f64,
+) -> Result<Vec<Vec<Option<WordTime>>>, String> {
     let frame = STRIDE as f64 / SAMPLE_RATE as f64;
     let frames_of = |w: Option<(f64, f64)>| match w {
-        Some((a, b)) if b >= a => (((a - WINDOW_SLACK) / frame).max(0.0) as usize, ((b + WINDOW_SLACK) / frame).ceil() as usize),
+        Some((a, b)) if b >= a => (((a - slack) / frame).max(0.0) as usize, ((b + slack) / frame).ceil() as usize),
         _ => (0, usize::MAX),
     };
     // A star before, between and after the lines; None marks one.
@@ -233,17 +244,32 @@ pub fn align_lines_within(
         .collect())
 }
 
-/// How far (seconds) a line may sit from where its neighbours' offset to
-/// the published timing puts it before it counts as misplaced.
-const GUIDE_TOLERANCE: f64 = 2.0;
+/// A line whose offset to the published timing is within this (seconds) of
+/// the line before or after it keeps step with it: it is where it was sung.
+/// (2 s was used first: a run of lines drifting 1.0, 1.8, 2.5, 3.2, 3.8 s
+/// late each agreed with its neighbour, so none was moved.)
+const STEP_TOLERANCE: f64 = 0.5;
+/// How far (seconds) a guided line may go outside its window (0.6 let a
+/// backing line spill into the next line; 0.3 measured better on eleven songs).
+const GUIDE_SLACK: f64 = 0.3;
+/// A line whose letters score at least this on average was clearly found:
+/// it stays, whatever the LRC says (an outro timed every 3 s exactly while
+/// sung 9–14 s earlier, at -0.5 to -0.9; misplaced lines score -2.4 and below).
+const GUIDE_TRUST: f32 = -1.5;
+/// Lines scoring below this can't vouch for an offset: a repeated chorus
+/// line the vocal fits badly (-4 to -6) slides onto the next repeat, and two
+/// that slide alike agree with each other.
+const GUIDE_REFERENCE: f32 = -3.0;
 
 /// Published lyrics with line times (LRC) are often timed to another edit
 /// (a longer intro, a shorter interlude), but within a passage the gaps
-/// between lines hold. After a first, unconstrained alignment, a line that
-/// sits far from where the lines before it, or the lines after it, say it
-/// should (a line pulled into an interlude) gets a window there, between its
-/// neighbours; the lines that agree keep where they are. None when every
-/// line agrees, so nothing needs aligning again.
+/// between lines hold. After a first, unconstrained alignment, the lines in
+/// step with a neighbour (`STEP_TOLERANCE`) are the reference. A line out of
+/// step with them (a backing line hung on the intro, a run crammed after a
+/// line placed late) gets a window where the reference lines around it say
+/// it is, when both sides agree on one offset, else where either side says,
+/// between its neighbours; the lines in step keep where they are. None when
+/// every line is in step, so nothing needs aligning again.
 pub fn guide_windows(first: &[Vec<Option<WordTime>>], lrc: &[Option<f64>]) -> Option<Vec<Option<(f64, f64)>>> {
     let n = first.len();
     let placed: Vec<Option<(f64, f64)>> = first
@@ -256,35 +282,98 @@ pub fn guide_windows(first: &[Vec<Option<WordTime>>], lrc: &[Option<f64>]) -> Op
         .collect();
     let lrc_at = |i: usize| lrc.get(i).copied().flatten();
     let offset: Vec<Option<f64>> = (0..n).map(|i| Some(placed[i]?.0 - lrc_at(i)?)).collect();
+    let near = |a: f64, b: Option<f64>| b.is_some_and(|b| (a - b).abs() <= STEP_TOLERANCE);
+    let score: Vec<Option<f32>> = first
+        .iter()
+        .map(|line| {
+            let ws: Vec<_> = line.iter().flatten().collect();
+            (!ws.is_empty()).then(|| ws.iter().map(|w| w.score).sum::<f32>() / ws.len() as f32)
+        })
+        .collect();
+    let clear: Vec<bool> = score.iter().map(|s| s.is_some_and(|s| s >= GUIDE_TRUST)).collect();
+    // The offset of a line that scores well enough, for the lines that do.
+    let vouched: Vec<Option<f64>> = (0..n).map(|i| offset[i].filter(|_| score[i].is_some_and(|s| s >= GUIDE_REFERENCE))).collect();
+    // In step: scores well enough and agrees with the nearest such line before or after.
+    let in_step: Vec<bool> = (0..n)
+        .map(|i| {
+            vouched[i].is_some_and(|o| near(o, (0..i).rev().find_map(|j| vouched[j])) || near(o, (i + 1..n).find_map(|j| vouched[j])))
+        })
+        .collect();
     let median = |mut v: Vec<f64>| -> Option<f64> {
         v.sort_by(f64::total_cmp);
         v.get(v.len() / 2).copied()
     };
+    let reference = |js: &mut dyn Iterator<Item = usize>| median(js.filter(|&j| in_step[j]).filter_map(|j| offset[j]).take(3).collect());
     let mut windows = vec![None; n];
+    let mut shifted = vec![false; n];
     let mut moved = false;
     for i in 0..n {
         let Some(at) = lrc_at(i) else { continue };
-        let before = median((0..i).rev().filter_map(|j| offset[j]).take(3).collect());
-        let after = median((i + 1..n).filter_map(|j| offset[j]).take(3).collect());
-        let guesses: Vec<f64> = [after, before].into_iter().flatten().collect();
-        // In place if it agrees with the line just before or after it, or
-        // with either side's median (one misplaced line can't sway it).
-        let prev = (0..i).rev().find_map(|j| offset[j]);
-        let next = (i + 1..n).find_map(|j| offset[j]);
+        if in_step[i] || clear[i] {
+            windows[i] = placed[i];
+            continue;
+        }
+        let before = reference(&mut (0..i).rev());
+        let after = reference(&mut (i + 1..n));
+        // Agrees with the lines in step on either side: in place.
         if let Some(own) = offset[i] {
-            let agrees = guesses.iter().chain(prev.iter()).chain(next.iter()).any(|o| (own - o).abs() <= GUIDE_TOLERANCE);
-            if guesses.is_empty() || agrees {
+            // Or between them, where the LRC drifts against the recording
+            // (timed to another version: +29.9 s before, +32.9 s after).
+            let prev = (0..i).rev().find_map(|j| vouched[j]);
+            let next = (i + 1..n).find_map(|j| vouched[j]);
+            let within = |b: Option<f64>, a: Option<f64>| matches!((b, a), (Some(b), Some(a)) if (own - b) * (own - a) < 0.0);
+            // Between its nearest neighbours only for a line that scores well
+            // enough: a run drifting late is between its neighbours too.
+            let between = within(before, after) || (vouched[i].is_some() && within(prev, next));
+            if near(own, before) || near(own, after) || between || (before.is_none() && after.is_none()) {
                 windows[i] = placed[i];
                 continue;
             }
         }
-        // Misplaced (or not placed): where a side says, between the neighbours.
-        let lo = (0..i).rev().find_map(|j| placed[j]).map_or(0.0, |p| p.1);
-        let hi = (i + 1..n).find_map(|j| placed[j]).map_or(f64::INFINITY, |p| p.0);
-        let Some(start) = guesses.iter().map(|o| at + o).find(|s| *s >= lo - 0.5 && *s < hi) else { continue };
+        let mut guesses: Vec<f64> = match (before, after) {
+            (Some(b), Some(a)) if (a - b).abs() <= STEP_TOLERANCE => vec![(a + b) / 2.0],
+            _ => [after, before].into_iter().flatten().collect(),
+        };
+        // Failing those, the line right after or before it that scores well
+        // enough (an intro line hung on the first seconds, in a song whose
+        // LRC is timed to a shorter version: only its neighbour's offset holds).
+        guesses.extend([(i + 1..n).find_map(|j| vouched[j]), (0..i).rev().find_map(|j| vouched[j])].into_iter().flatten());
+        // After the start of the nearest line in step before it (not its end:
+        // a held last word can soak up the lines after it) and before the next.
+        // Lines keep their order: it can't pass the line before or after it
+        // (the reference lines may be far off, where the LRC is timed to
+        // another version and their offset no longer holds).
+        // Only lines placed with some confidence (or already moved) bound it:
+        // in a chorus the aligner lost, the next lines' first places are wrong too.
+        let lo = (0..i).rev().find_map(|j| if shifted[j] { windows[j] } else { placed[j].filter(|_| vouched[j].is_some()) }).map_or(0.0, |p| p.0);
+        let hi = (i + 1..n).find_map(|j| placed[j].filter(|_| vouched[j].is_some())).map_or(f64::INFINITY, |p| p.0);
+        let Some(start) = guesses.iter().map(|o| at + o).find(|s| *s > lo && *s < hi) else { continue };
         let len = (i + 1..n).find_map(lrc_at).map_or(6.0, |next| next - at).clamp(1.0, 12.0);
         windows[i] = Some((start, (start + len).min(hi)));
+        shifted[i] = true;
         moved = true;
+    }
+    // A line the vocal fits badly ends before the next line starts: a vowel
+    // it holds ("mưa" stretched over 3 s) would otherwise take the next
+    // line's place, which then gets crammed into what is left.
+    // In order, or unconstrained: one impossible window would otherwise
+    // throw the whole guided alignment away. A window kept in place that a
+    // moved line before it passes is dropped, and the other way round.
+    for i in 1..n {
+        let Some((a, _)) = windows[i] else { continue };
+        if let Some(j) = (0..i).rev().find(|&j| windows[j].is_some()) {
+            if windows[j].unwrap().0 > a + 1e-6 {
+                windows[if shifted[j] { j } else { i }] = None;
+            }
+        }
+    }
+    if moved {
+        for i in 0..n.saturating_sub(1) {
+            let (Some((a, b)), Some((next, _))) = (windows[i], windows[i + 1]) else { continue };
+            if !clear[i] && b > next {
+                windows[i] = Some((a, next.max(a + 0.5)));
+            }
+        }
     }
     moved.then_some(windows)
 }
@@ -293,7 +382,7 @@ pub fn guide_windows(first: &[Vec<Option<WordTime>>], lrc: &[Option<f64>]) -> Op
 pub fn align_lines_guided(em: &Emissions, lines: &[Vec<String>], lrc: &[Option<f64>], star_penalty: f32) -> Result<Vec<Vec<Option<WordTime>>>, String> {
     let first = align_lines_within(em, lines, &[], star_penalty)?;
     match guide_windows(&first, lrc) {
-        Some(windows) => align_lines_within(em, lines, &windows, star_penalty),
+        Some(windows) => align_lines_slack(em, lines, &windows, star_penalty, GUIDE_SLACK),
         None => Ok(first),
     }
 }
@@ -500,8 +589,15 @@ impl Aligner {
 mod tests {
     use super::*;
 
+    /// A line the aligner placed without much confidence (misplaced lines
+    /// scored -3.1 to -5.1 in the songs these tests come from).
     fn line_at(start: f64, end: f64) -> Vec<Option<WordTime>> {
-        vec![Some(WordTime { start, end, score: -0.5 })]
+        vec![Some(WordTime { start, end, score: -3.5 })]
+    }
+
+    /// A line the aligner placed well enough to vouch for its offset.
+    fn good(start: f64, end: f64) -> Vec<Option<WordTime>> {
+        vec![Some(WordTime { start, end, score: -1.0 })]
     }
 
     #[test]
@@ -510,12 +606,60 @@ mod tests {
         // offsets +25 before it, +16 from it on. The aligner put line 3 nine
         // seconds early (into the interlude).
         let lrc = [Some(10.0), Some(16.0), Some(40.0), Some(46.0), Some(52.0)];
-        let first = vec![line_at(35.0, 40.0), line_at(41.0, 46.0), line_at(47.0, 50.0), line_at(62.0, 67.0), line_at(68.0, 73.0)];
+        let first = vec![good(35.0, 40.0), good(41.0, 46.0), line_at(47.0, 50.0), good(62.0, 67.0), good(68.0, 73.0)];
         let w = guide_windows(&first, &lrc).expect("line 3 is out of place");
         let (a, _) = w[2].unwrap();
         assert!((a - 56.0).abs() < 0.01, "expected at 40 + 16 = 56, got {a}");
         assert_eq!(w[0], Some((35.0, 40.0)));
         assert_eq!(w[3], Some((62.0, 67.0)));
+    }
+
+    #[test]
+    fn guide_moves_a_run_of_lines_drifting_late() {
+        // The LRC fits this recording (offset 0); the aligner put a run of
+        // lines 3.8, 3.2, 2.5, 1.8 s late, each within 2 s of the next.
+        let lrc = [Some(10.0), Some(20.0), Some(21.2), Some(22.3), Some(23.6), Some(30.0), Some(32.0)];
+        let first = vec![
+            good(10.0, 11.0),
+            line_at(23.8, 24.2),
+            line_at(24.4, 24.9),
+            line_at(24.8, 25.3),
+            line_at(25.4, 26.0),
+            good(30.05, 31.0),
+            good(32.1, 33.0),
+        ];
+        let w = guide_windows(&first, &lrc).expect("the run is out of place");
+        for (i, at) in [(1, 20.0), (2, 21.2), (3, 22.3), (4, 23.6)] {
+            let (a, _) = w[i].unwrap();
+            assert!((a - (at + 0.05)).abs() < 0.1, "line {i}: expected near {at}, got {a}");
+        }
+        assert_eq!(w[0], Some((10.0, 11.0)));
+        assert_eq!(w[5], Some((30.05, 31.0)));
+    }
+
+    #[test]
+    fn guide_keeps_lines_found_clearly() {
+        // An outro the LRC times every 3 s, sung earlier and found clearly.
+        let lrc = [Some(10.0), Some(14.0), Some(244.9), Some(247.9), Some(250.9)];
+        let clear = |start: f64, end: f64| vec![Some(WordTime { start, end, score: -0.6 })];
+        let first = vec![good(10.0, 13.0), good(14.0, 17.0), clear(230.4, 233.4), clear(234.6, 237.9), line_at(241.4, 244.0)];
+        let w = guide_windows(&first, &lrc);
+        if let Some(w) = w {
+            assert_eq!(w[2], Some((230.4, 233.4)));
+            assert_eq!(w[3], Some((234.6, 237.9)));
+        }
+    }
+
+    #[test]
+    fn guide_keeps_a_line_where_the_lrc_drifts() {
+        // LRC timed to another version: +29.9 s here, +32.9 s two lines on.
+        // The line between, found fairly well at +31.3, stays.
+        let lrc = [Some(20.08), Some(22.56), Some(23.72), Some(25.43), Some(27.51)];
+        let fair = vec![Some(WordTime { start: 54.98, end: 57.08, score: -1.8 })];
+        let first = vec![good(50.02, 52.7), line_at(53.42, 54.44), fair, good(58.34, 59.48), good(59.86, 62.58)];
+        if let Some(w) = guide_windows(&first, &lrc) {
+            assert_eq!(w[2], Some((54.98, 57.08)));
+        }
     }
 
     #[test]

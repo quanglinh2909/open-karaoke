@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{DtwMode, DtwModelPreset, DtwParameters, FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 pub struct ModelInfo {
     pub file: &'static str,
@@ -88,7 +88,13 @@ pub fn transcribe(
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<HeardLine>, String> {
     let fail = |e: whisper_rs::WhisperError| format!("Nhận dạng giọng hát thất bại: {e}");
-    let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default())
+    // DTW over the model's alignment heads times each token far better than
+    // the timestamp-token guess (which spread a phrase's words over 20 s).
+    let mut cparams = WhisperContextParameters::default();
+    if let Some(preset) = dtw_preset(model) {
+        cparams.dtw_parameters(DtwParameters { mode: DtwMode::ModelPreset { model_preset: preset }, ..Default::default() });
+    }
+    let ctx = WhisperContext::new_with_params(model, cparams)
         .map_err(|e| format!("Không tải được mô hình nhận dạng giọng hát: {e}"))?;
     let mut state = ctx.create_state().map_err(fail)?;
     let eot = ctx.token_eot();
@@ -220,6 +226,7 @@ fn heard_line(seg: &whisper_rs::WhisperSegment, eot: i32, offset: f64) -> Heard 
     let mut words: Vec<HeardWord> = Vec::new();
     let mut bytes: Vec<u8> = Vec::new();
     let mut cur: Option<HeardWord> = None;
+    let mut dtw = false;
     let flush = |cur: &mut Option<HeardWord>, bytes: &mut Vec<u8>, words: &mut Vec<HeardWord>| {
         if let Some(mut w) = cur.take() {
             w.text = clean_word(&String::from_utf8_lossy(bytes));
@@ -236,7 +243,13 @@ fn heard_line(seg: &whisper_rs::WhisperSegment, eot: i32, offset: f64) -> Heard 
         }
         let data = tok.token_data();
         let piece = tok.to_bytes().unwrap_or_default();
-        let (t0, t1) = (offset + data.t0 as f64 / 100.0, offset + data.t1 as f64 / 100.0);
+        let (mut t0, mut t1) = (offset + data.t0 as f64 / 100.0, offset + data.t1 as f64 / 100.0);
+        // DTW's time (where the token is sung) when the model has alignment heads.
+        if data.t_dtw >= 0 {
+            dtw = true;
+            t0 = offset + data.t_dtw as f64 / 100.0;
+            t1 = t0;
+        }
         if piece.first() == Some(&b' ') || cur.is_none() {
             flush(&mut cur, &mut bytes, &mut words);
             cur = Some(HeardWord { text: String::new(), start: t0, end: t1, p: data.p });
@@ -248,6 +261,18 @@ fn heard_line(seg: &whisper_rs::WhisperSegment, eot: i32, offset: f64) -> Heard 
         bytes.extend_from_slice(piece);
     }
     flush(&mut cur, &mut bytes, &mut words);
+    // DTW gives each token a point in time: a word lasts until the next
+    // (at most 1 s; the last one 0.3 s).
+    if dtw {
+        for i in 0..words.len() {
+            let next = words.get(i + 1).map(|w| w.start);
+            let w = &mut words[i];
+            w.end = match next {
+                Some(n) => n.min(w.start + 1.0).max(w.start),
+                None => w.start + 0.3,
+            };
+        }
+    }
     drop_piled(&mut words);
     if words.is_empty() {
         return Heard::Nothing;
@@ -257,6 +282,20 @@ fn heard_line(seg: &whisper_rs::WhisperSegment, eot: i32, offset: f64) -> Heard 
         end: offset + seg.end_timestamp() as f64 / 100.0,
         words,
     })
+}
+
+/// The alignment heads for DTW timing, by the model's file name.
+fn dtw_preset(model: &Path) -> Option<DtwModelPreset> {
+    let name = model.file_name()?.to_str()?.to_ascii_lowercase();
+    if name.contains("large-v3-turbo") {
+        Some(DtwModelPreset::LargeV3Turbo)
+    } else if name.contains("large-v3") {
+        Some(DtwModelPreset::LargeV3)
+    } else if name.contains("large-v2") {
+        Some(DtwModelPreset::LargeV2)
+    } else {
+        None
+    }
 }
 
 /// Longest chunk handed to Whisper (its window is 30 s).

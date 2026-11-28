@@ -107,7 +107,7 @@ export function linesFromPlain(plain: string): Line[] {
  * sang something else there (the LRC has "Gặp" where this recording has
  * "Tìm"), or skipped it, and CTC had to put it somewhere anyway.
  */
-const WORD_MIN = -4.5;
+export const WORD_MIN = -4.5;
 /** Seconds per word when placing words that weren't heard. */
 const PACE = 0.3;
 
@@ -160,6 +160,24 @@ function placeUnheardLines(
 }
 
 /**
+ * A line's first word keeps the aligner's time even when it scores low:
+ * line starts are what the aligner gets right (checked against the LRC or
+ * Whisper's windows), and without one the line's words are placed from the
+ * previous line's. Sung English scores low throughout ("Come" at -6.1, placed
+ * within 0.05 s of the note), which pulled a chorus line a second late.
+ */
+function anchorLineStarts(lineOf: number[], aligned: (WordTime | null)[], times: (WordTime | null)[]) {
+  for (let i = 0; i < times.length; i++) {
+    if (times[i] || (i > 0 && lineOf[i] === lineOf[i - 1])) continue;
+    const t = aligned[i];
+    if (!t) continue;
+    const prevEnd = times.slice(0, i).reverse().find(Boolean)?.end ?? 0;
+    const nextStart = times.slice(i + 1).find(Boolean)?.start ?? Infinity;
+    if (t.start >= prevEnd - 0.05 && t.end <= nextStart + 0.05) times[i] = t;
+  }
+}
+
+/**
  * Rebuild `lines` with the word times from forced alignment. Words that
  * weren't heard (or have no letters, like numbers) are placed next to the
  * nearest heard word of their line at a natural pace. Null when too little
@@ -170,6 +188,8 @@ export function retime(
   heardTimes: (WordTime | null)[],
   /** Each line's published (LRC) time, if the lines are the published ones. */
   lrcStarts: (number | null)[] | null = null,
+  /** The lines are known to be in place (in step with the LRC): don't reject the fit for low scores. */
+  trusted = false,
 ): Line[] | null {
   if (heardTimes.length !== all.reduce((n, l) => n + l.words.length, 0))
     return null;
@@ -213,9 +233,10 @@ export function retime(
   const agreed = words
     .map((w, i) => ({ w, t: times[i] }))
     .filter(({ w }) => (w as MergedWord).heard !== false);
-  if (agreed.filter(({ t }) => t).length < agreed.length * 0.8) return null;
+  if (!trusted && agreed.filter(({ t }) => t).length < agreed.length * 0.8) return null;
   const lineOf = lines.flatMap((l, i) => l.words.map(() => i));
   if (lrcStarts) placeUnheardLines(lines, origin, lineOf, times, lrcStarts);
+  anchorLineStarts(lineOf, aligned, times);
 
   const timed: { start: number; end: number }[] = [];
   for (let i = 0; i < words.length;) {
@@ -226,10 +247,24 @@ export function retime(
       continue;
     }
     let j = i;
-    while (j < words.length && !times[j]) j++;
+    // A run of unheard words stops at a line's end: one line's leftover
+    // words must not be pushed into the next line's time.
+    while (j < words.length && !times[j] && (j === i || lineOf[j] === lineOf[j - 1])) j++;
     const n = j - i;
     const prev = timed.length ? timed[timed.length - 1].end : null;
     const next = times[j]?.start ?? null;
+    // A long gap inside a line: the aligner's own (low-scoring) times are a
+    // better guess than words piled against one end. They are in order and
+    // between the heard words around them (one monotone path).
+    const raw = aligned.slice(i, j);
+    if (
+      prev !== null && next !== null && next - prev > 2 * PACE * n &&
+      lineOf[i] === lineOf[j] && raw.every((t) => t && t.start >= prev - 0.05 && t.end <= next + 0.05)
+    ) {
+      for (const t of raw as WordTime[]) timed.push({ start: t.start, end: t.end });
+      i = j;
+      continue;
+    }
     let from: number;
     if (prev !== null && next !== null && next - prev <= 2 * PACE * n)
       from = prev;
@@ -504,6 +539,12 @@ function extraWords(shorter: Word[], longer: Word[]): number[] {
 }
 
 /**
+ * How much better (mean letter log-probability) Whisper's word must fit the
+ * vocal to replace the published one; also for a published rival line.
+ */
+const PUBLISHED_EDGE = 1;
+
+/**
  * Where Whisper and the LRC disagree, keep whichever version the vocal fits
  * better: per line for rival lines, per word for disputed words. `results[v]`
  * is the aligner's result for version v (0: `lines` as they are).
@@ -544,8 +585,12 @@ export function chooseVariants(
         return { ...l, words, text: words.map((w) => w.text).join(" ") };
       }
       let best = 0;
+      // A published rival line ("Làm cho anh không thể" with Whisper's
+      // "sai" for this line's "say") must fit clearly better.
+      const edge = l.repeats ? 0 : PUBLISHED_EDGE;
       l.alts.forEach((_, k) => {
-        if (mean(results[k + 1]?.[i]) > mean(results[best]?.[i])) best = k + 1;
+        const m = mean(results[k + 1]?.[i]);
+        if (m > mean(results[best]?.[i]) + (best === 0 ? edge : 0)) best = k + 1;
       });
       if (best === 0) return l;
       changed = true;
@@ -553,11 +598,18 @@ export function chooseVariants(
       return { ...l, words, text: words.map((w) => w.text).join(" ") };
     }
     const words = l.words.map((w, k) => {
-      const other = (w as MergedWord).alt;
-      if (!other || score(results[1]?.[i]?.[k]) <= score(results[0][i]?.[k]))
-        return w;
+      const { alt: other, altPublished } = w as MergedWord;
+      if (!other) return w;
+      // The published word unless the vocal clearly fits Whisper's better:
+      // the aligner barely tells "say" from "sai" or "Bấm" from "Bông", and
+      // Whisper mishears far more often than lyrics sites misspell.
+      const mine = score(results[0][i]?.[k]);
+      const theirs = score(results[1]?.[i]?.[k]);
+      const toOther = altPublished ? theirs >= mine - PUBLISHED_EDGE : theirs > mine;
+      if (!toOther) return w;
       changed = true;
-      return { ...w, text: other };
+      const { alt: _a, altPublished: _p, ...rest } = w as MergedWord;
+      return { ...rest, text: other, ...(altPublished ? {} : { alt: w.text, altPublished: true }) };
     });
     return { ...l, words, text: words.map((w) => w.text).join(" ") };
   });

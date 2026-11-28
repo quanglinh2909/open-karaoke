@@ -88,9 +88,10 @@ function look(p: number): { alpha: number; scale: number } {
   // The line just sung fades out faster than it glides (the stage's 0.45 s vs 0.6 s).
   if (p < 0)
     return { alpha: Math.max(0, 1 + p / 0.75), scale: lerp(1, 0.72, -p) };
-  if (p < 1) return { alpha: lerp(1, 0.55, p), scale: lerp(1, 0.72, p) };
-  if (p < 2) return { alpha: lerp(0.55, 0.25, p - 1), scale: 0.72 };
-  return { alpha: lerp(0.25, 0, p - 2), scale: 0.72 };
+  // The next lines stay readable over a picture (the stage's 0.55 / 0.25 vanish on a bright one).
+  if (p < 1) return { alpha: lerp(1, 0.85, p), scale: lerp(1, 0.72, p) };
+  if (p < 2) return { alpha: lerp(0.85, 0.6, p - 1), scale: 0.72 };
+  return { alpha: lerp(0.6, 0, p - 2), scale: 0.72 };
 }
 
 /** Duets: each singer's colours (as on stage): the sung fill over the
@@ -126,6 +127,8 @@ export function drawer(
   } = {},
 ) {
   const portrait = H > W;
+  /** Exports always lie over a picture: outlines and dark rims everywhere (see `drawWord`). */
+  const overPicture = true;
   // Same proportions as the stage: one size for every line, wrapped once.
   const size = Math.round(portrait ? W * 0.068 : H * 0.072);
   const em = (x: number) => x * size;
@@ -319,10 +322,13 @@ export function drawer(
         ctx.restore();
       }
     }
-    // The wipe, with a soft edge on the line being sung (the stage's gradient).
-    // Over a picture (classic, subtitle) it's the karaoke-machine look
-    // instead: solid white still to sing, filling with pink as it is sung.
-    const over = style !== "scroll";
+    // The wipe, with a soft edge on the line being sung. A video always lies
+    // over a picture (the recording's video, the artwork, the user's own, the
+    // moving background), so every style has the karaoke-machine look:
+    // outlined, solid white still to sing, filling with pink as it is sung.
+    // (The scroll style once kept the stage's faint white, which a bright
+    // picture swallowed.)
+    const over = true;
     const todo = over ? "#ffffff" : dim;
     const who = singers[li];
     const [doneA, doneB] = over
@@ -355,7 +361,7 @@ export function drawer(
       ctx.shadowColor = "rgba(255, 61, 127, 0.35)";
       ctx.shadowBlur = em(0.5);
     }
-    if (style !== "scroll") {
+    if (overPicture) {
       // Over a busy picture (classic and subtitle styles): a dark outline.
       ctx.save();
       ctx.shadowBlur = 0;
@@ -502,7 +508,7 @@ export function drawer(
     const color = singers[li] ? SINGER_COLORS[singers[li]!].over[1] : "#ff8fc0";
     ctx.save();
     for (const dots of rows.values()) {
-      if (style !== "scroll") {
+      if (overPicture) {
         ctx.strokeStyle = "rgba(8, 6, 12, 0.45)";
         ctx.lineWidth = em(0.06);
         ctx.beginPath();
@@ -516,7 +522,7 @@ export function drawer(
       ctx.stroke();
       for (const d of dots) {
         ctx.shadowBlur = 0;
-        if (style !== "scroll") {
+        if (overPicture) {
           ctx.fillStyle = "rgba(8, 6, 12, 0.55)";
           ctx.beginPath();
           ctx.arc(d.x, d.y, em(d.on ? 0.09 : 0.075), 0, Math.PI * 2);
@@ -696,7 +702,7 @@ export function drawer(
           ctx.bezierCurveTo(mx, py, mx, cy, cx, cy);
         }
       };
-      if (style !== "scroll") {
+      if (overPicture) {
         ctx.strokeStyle = "rgba(8, 6, 12, 0.5)";
         ctx.lineWidth = em(0.09);
         path();

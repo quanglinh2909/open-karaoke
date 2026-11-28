@@ -26,6 +26,7 @@ import {
   retime,
   spokenForm,
   variantCount,
+  WORD_MIN,
   withHums,
 } from "./align";
 import { libraryEntry, saveToLibrary, withFixes, type LyricIssue, type LyricsPick, type SongParts } from "./library";
@@ -214,9 +215,12 @@ export function startLyrics(songId: string, mode: FitMode = "fast") {
   if (!sourceId) return;
   const isOpen = st().song?.sourceId === sourceId;
   const running = preparing.get(sourceId);
-  if (running && stopped.has(sourceId)) {
+  // A fast fit is running and Whisper was asked for: joining it would hand
+  // back the fast result, so run Whisper once it ends (about a minute).
+  const upgrade = running && mode === "whisper" && preparingMode.get(sourceId) === "fast";
+  if (running && (stopped.has(sourceId) || upgrade)) {
     // Stopped, but its current step hasn't ended yet (Whisper notices
-    // between chunks): start again as soon as it has.
+    // between chunks), or the wrong kind of fit: start again once it has.
     restartWanted.add(sourceId);
     if (isOpen) st().patchSong({ aligning: { stage: "queue", fraction: 0 } });
     // After every callback on the old run (its listener's clean-up too).
@@ -459,6 +463,8 @@ interface Prepared {
 
 /** Lyrics being prepared, per recording: one pipeline each, however often the song is opened. */
 const preparing = new Map<string, Promise<Prepared>>();
+/** The kind of fit each of `preparing` is. */
+const preparingMode = new Map<string, FitMode>();
 
 /**
  * Listen to the singer, merge with the published lyrics, time every word,
@@ -466,7 +472,8 @@ const preparing = new Map<string, Promise<Prepared>>();
  * is closed (the backend takes recordings one at a time, in order), so the
  * lyrics are ready next time; it ends between steps once stopped.
  */
-function prepareLyrics(
+// Exported for the pipeline bench (src-tauri/examples/align_server.rs).
+export function prepareLyrics(
   songId: string,
   sourceId: string,
   published: Line[] | null,
@@ -510,29 +517,61 @@ function prepareLyrics(
         // Whisper only when asked for (or when there are no lyrics to time:
         // then hearing the singer is the only way to get any).
         const listened = mode === "whisper" || !published?.length;
-        const { lines, error: heardError } = listened
+        let { lines, error: heardError } = listened
           ? await hear()
           : { lines: published, error: null as string | null };
         if (!lines?.length)
           return { lines: null, error: heardError ?? "không có lời để canh", warning: null };
-        const fit = { score: 0, unsung: false, lineScores: [] as number[] };
-        const words = await timeWords(sourceId, lines, fit);
+        let fit = newFit();
+        let words = await timeWords(sourceId, lines, fit);
         halt();
-        if (!listened && fit.score < MISFIT_SCORE)
+        let issues = words ? findIssues(lines, words, fit) : [];
+        // Whisper's version against the published lyrics timed alone (as the
+        // fast fit does: a second, the aligner's model has already run). Keep
+        // Whisper's only if it isn't worse: misheard, it fills the lyrics with
+        // invented lines ("kamo lê nàt tu") that pass every other check.
+        if (listened && published?.length && lines !== published) {
+          const fastFit = newFit();
+          const fastWords = await timeWords(sourceId, published, fastFit);
+          halt();
+          const fastIssues = fastWords ? findIssues(published, fastWords, fastFit) : [];
+          // A line both fits put at the same time, unflagged in the
+          // published one (in step with the LRC there), is confirmed.
+          if (fastWords)
+            issues = issues.filter(
+              (it) =>
+                !fastWords.some(
+                  (l) =>
+                    l.text === it.text &&
+                    Math.abs(l.start - it.start) <= CONFIRM_GAP &&
+                    !fastIssues.some((f) => f.text === l.text && Math.abs(f.start - l.start) < 0.01),
+                ),
+            );
+          if (
+            fastWords &&
+            (!words ||
+              issues.length > fastIssues.length + WORSE_ISSUES ||
+              fit.heardShare < fastFit.heardShare - WORSE_SHARE)
+          ) {
+            warnings.push(
+              words
+                ? "Whisper nghe ra lời kém hơn lời có sẵn, nên đã canh theo lời có sẵn (như “Khớp nhanh”)."
+                : "Whisper nghe ra lời không khớp đủ để canh, nên đã canh theo lời có sẵn (như “Khớp nhanh”).",
+            );
+            lines = published;
+            words = fastWords;
+            fit = fastFit;
+            issues = fastIssues;
+          }
+        }
+        // Lines that keep step with their neighbours' offset to the LRC were
+        // found, whatever their score: sung English scores lower than
+        // Vietnamese (one song: every line +42.6 s ± 0.3, median -2.8).
+        const kept = inStep(fit.lrcDiffs).filter(Boolean).length;
+        if (!listened && fit.score < MISFIT_SCORE && kept < fit.lrcDiffs.length * IN_STEP_SHARE)
           warnings.push(
             "lời có vẻ không khớp giọng hát (AI canh được rất ít chữ). Kiểm tra lại lời ở tab Bài hát → Lời bài hát, hoặc thử “Khớp kỹ (Whisper)”.",
           );
-        // Lines the aligner could hardly find: shown for the user to check.
-        const issues: LyricIssue[] = [];
-        if (words)
-          lines.forEach((l, i) => {
-            const sc = fit.lineScores[i];
-            // Same lines in the same order (the fast fit drops none); a chorus
-            // repeats, so match by position, by text only as a fallback.
-            const placed = words.length === lines.length ? words[i] : words.find((w) => w.text === l.text);
-            if (sc !== undefined && sc < DOUBT_SCORE && placed)
-              issues.push({ text: placed.text, start: placed.start, score: Math.round(sc * 100) / 100 });
-          });
         if (issues.length)
           warnings.push(
             `${issues.length} dòng có thể canh sai (đánh dấu ⚠). Xem ở tab Bài hát → Dòng cần kiểm tra; sửa lời hoặc thử “Khớp kỹ (Whisper)”.`,
@@ -553,8 +592,12 @@ function prepareLyrics(
         if (error !== "cancelled") console.warn("Lyrics alignment failed:", error);
         return { lines: null, error, warning: null };
       }
-    })().finally(() => preparing.delete(sourceId));
+    })().finally(() => {
+      preparing.delete(sourceId);
+      preparingMode.delete(sourceId);
+    });
     preparing.set(sourceId, job);
+    preparingMode.set(sourceId, mode);
   }
   return job;
 }
@@ -629,6 +672,144 @@ function unsungPassage(times: (WordTime | null)[][]): boolean {
 }
 
 /** The median over lines of each line's mean word score (0 = clearly sung). */
+/** How well a fit went: scores, and each line's offset from its LRC time. */
+interface Fit {
+  score: number;
+  unsung: boolean;
+  lineScores: number[];
+  /** Placed start − LRC start per line (empty without LRC times). */
+  lrcDiffs: (number | null)[];
+  /** Share of the words the aligner could hear (scoring at least `WORD_MIN`). */
+  heardShare: number;
+}
+
+const newFit = (): Fit => ({ score: 0, unsung: false, lineScores: [], lrcDiffs: [], heardShare: 0 });
+
+/** A line within this (seconds) of a neighbour's LRC offset keeps step with it. */
+const IN_STEP = 0.5;
+/** Share of lines in step above which the lyrics fit, whatever the scores. */
+const IN_STEP_SHARE = 0.8;
+
+/**
+ * Per line: whether its offset to the LRC matches the previous or next
+ * line's. Neighbours, not one global offset: LRC files timed to another
+ * edit shift part-way through (a longer intro, a shorter interlude).
+ */
+function inStep(diffs: (number | null)[]): boolean[] {
+  const near = (a: number | null, b: number | null | undefined) =>
+    a !== null && b !== null && b !== undefined && Math.abs(a - b) <= IN_STEP;
+  return diffs.map((d, i) => {
+    const { prev, next, before, after } = sides(diffs, i);
+    return near(d, prev) || near(d, next) || near(d, before) || near(d, after);
+  });
+}
+
+/** The nearest offsets on each side of line `i`, and the median of up to three on each side. */
+function sides(diffs: (number | null)[], i: number) {
+  const pick = (from: number, step: number) => {
+    const out: number[] = [];
+    for (let j = from; j >= 0 && j < diffs.length && out.length < 3; j += step) {
+      const d = diffs[j];
+      if (d !== null) out.push(d);
+    }
+    return out;
+  };
+  const median = (v: number[]) => (v.length ? [...v].sort((a, b) => a - b)[Math.floor(v.length / 2)] : null);
+  const b = pick(i - 1, -1);
+  const a = pick(i + 1, 1);
+  return { prev: b[0] ?? null, next: a[0] ?? null, before: median(b), after: median(a) };
+}
+
+/**
+ * Lines the aligner could hardly find (a hum, an ad-lib: "Uhm-mm-mm, mm"
+ * hung 1.8 s early on a held "m") moved, whole, to where the LRC puts them
+ * by the lines around them, when those agree on one offset (after the
+ * aligner's own guide, `guide_windows` in align.rs).
+ */
+function snapToLrc(first: (WordTime | null)[][], lrc: number[], scores: number[]): (WordTime | null)[][] {
+  const start = (ws: (WordTime | null)[]) => ws.find((w): w is WordTime => !!w) ?? null;
+  const end = (ws: (WordTime | null)[]) => [...ws].reverse().find((w): w is WordTime => !!w) ?? null;
+  const diffs = first.map((ws, i) => {
+    const s = start(ws);
+    return s ? s.start - lrc[i] : null;
+  });
+  const onTime = inStep(diffs);
+  // The offset the lines in step around a line agree on (up to three each
+  // side; lines out of step don't count: in a chorus the aligner lost, a
+  // run of them would outvote the rest).
+  const reference = (from: number, step: number) => {
+    const v: number[] = [];
+    for (let j = from; j >= 0 && j < diffs.length && v.length < 3; j += step)
+      if (onTime[j] && scores[j] >= REFERENCE_SCORE && diffs[j] !== null) v.push(diffs[j]!);
+    return v.length ? v.sort((a, b) => a - b)[Math.floor(v.length / 2)] : null;
+  };
+  const target = first.map((ws, i) => {
+    if (!start(ws) || onTime[i] || !(scores[i] < DOUBT_SCORE)) return null;
+    const before = reference(i - 1, -1);
+    const after = reference(i + 1, 1);
+    // Both sides must agree: with lines in step on one side only (the end of
+    // a song whose LRC is timed to another version) the LRC is no guide, and
+    // the aligner's own guide has already kept the line near it.
+    if (before === null || after === null || Math.abs(before - after) > IN_STEP) return null;
+    return lrc[i] + (before + after) / 2;
+  });
+  const out = first.slice();
+  first.forEach((ws, i) => {
+    const s = start(ws);
+    const e = end(ws);
+    const to = target[i];
+    if (!s || !e || to === null) return;
+    // After the start of the line before's last word, not its end: a held
+    // last word soaks up the hum after it ("(Mm-mm)" 2 s late). It is cut
+    // short where this line now starts.
+    const prev = out[i - 1] ?? [];
+    const last = end(prev);
+    const lo = last ? last.start + 0.1 : 0;
+    const hi = target[i + 1] ?? start(out[i + 1] ?? [])?.start ?? Infinity;
+    const at = Math.max(to, lo);
+    if (last && last.end > at) out[i - 1] = prev.map((w) => (w === last ? { ...w, end: at } : w));
+    const len = e.end - s.start;
+    const room = hi - at;
+    if (room < Math.min(len, 0.25 * ws.length)) return;
+    const k = Math.min(1, room / len);
+    out[i] = ws.map((w) =>
+      w && {
+        start: at + (w.start - s.start) * k,
+        end: at + (w.end - s.start) * k,
+        // Kept as placed: the line is where its neighbours say.
+        score: Math.max(w.score, WORD_MIN),
+      },
+    );
+  });
+  return out;
+}
+
+/** Lines the aligner could hardly find (and not in step with the LRC): shown for the user to check. */
+function findIssues(lines: Line[], words: Line[], fit: Fit): LyricIssue[] {
+  const onTime = inStep(fit.lrcDiffs);
+  const issues: LyricIssue[] = [];
+  lines.forEach((l, i) => {
+    const sc = fit.lineScores[i];
+    // Same lines in the same order (the fast fit drops none); a chorus
+    // repeats, so match by position, by text only as a fallback.
+    const placed = words.length === lines.length ? words[i] : words.find((w) => w.text === l.text);
+    if (sc !== undefined && sc < DOUBT_SCORE && placed && !onTime[i])
+      issues.push({ text: placed.text, start: placed.start, score: Math.round(sc * 100) / 100 });
+  });
+  return issues;
+}
+
+/**
+ * Whisper's fit loses to the published lyrics' with this many more flagged
+ * lines, or this much less of its words heard by the aligner.
+ */
+const WORSE_ISSUES = 2;
+/** Lines scoring below this can't vouch for an offset (as `GUIDE_REFERENCE` in align.rs). */
+const REFERENCE_SCORE = -3;
+/** Seconds within which both fits placing a line confirm it. */
+const CONFIRM_GAP = 0.5;
+const WORSE_SHARE = 0.05;
+
 function medianLineScore(times: (WordTime | null)[][]): number {
   const lines = times
     .map((ws) => ws.filter((w): w is WordTime => !!w))
@@ -642,7 +823,7 @@ function medianLineScore(times: (WordTime | null)[][]): number {
 async function timeWords(
   sourceId: string,
   lines: Line[],
-  fit?: { score: number; unsung: boolean; lineScores: number[] },
+  fit?: Fit,
 ): Promise<Line[] | null> {
   // Where Whisper heard each line (none for lines it didn't hear).
   const windows = (lines as MergedLine[]).map((l) => l.heardAt ?? null);
@@ -658,14 +839,24 @@ async function timeWords(
       windows,
       lrc,
     );
-  const first = await align(lines.map((l) => l.words.map((w) => w.text)));
+  const aligned = await align(lines.map((l) => l.words.map((w) => w.text)));
+  const scores = aligned.map((ws) => {
+    const placed = ws.filter((w): w is WordTime => !!w);
+    return placed.length ? placed.reduce((a, w) => a + w.score, 0) / placed.length : NaN;
+  });
+  const first = lrc ? snapToLrc(aligned, lrc, scores) : aligned;
   if (fit) {
-    fit.score = medianLineScore(first);
-    fit.unsung = unsungPassage(first);
-    fit.lineScores = first.map((ws) => {
-      const placed = ws.filter((w): w is WordTime => !!w);
-      return placed.length ? placed.reduce((a, w) => a + w.score, 0) / placed.length : NaN;
-    });
+    fit.score = medianLineScore(aligned);
+    fit.unsung = unsungPassage(aligned);
+    fit.lrcDiffs = lrc
+      ? first.map((ws, i) => {
+          const at = ws.find((w): w is WordTime => !!w);
+          return at ? at.start - lrc[i] : null;
+        })
+      : [];
+    fit.lineScores = scores;
+    const all = aligned.flat();
+    fit.heardShare = all.filter((w) => w && w.score >= WORD_MIN).length / (all.length || 1);
   }
   let times = first.flat();
   // Where Whisper and the LRC disagree outright, align the other version
@@ -684,7 +875,10 @@ async function timeWords(
       ).flat();
     }
   }
-  return retime(lines, times, lrc);
+  // With most lines in step with the LRC the timing holds even where few
+  // letters score well (a chorus under thick backing vocals at -4 to -7).
+  const trusted = !!lrc && !!fit && inStep(fit.lrcDiffs).filter(Boolean).length >= fit.lrcDiffs.length * IN_STEP_SHARE;
+  return retime(lines, times, lrc, trusted);
 }
 
 /** Move the whole LRC to where the vocal activity fits best; the applied offset, or null. */
@@ -1136,6 +1330,7 @@ async function restoreSettings(token: number) {
   if (s) {
     if (s.userOffset) st().patchSong({ userOffset: s.userOffset });
     if (s.trim) st().patchSong({ trim: s.trim });
+    if (s.cuts?.length) st().patchSong({ cuts: s.cuts });
     if (s.key) {
       st().patchSong({ keyAuto: false });
       st().setParams({ tune_key: s.key.tonic, tune_scale: s.key.scale });
@@ -1174,6 +1369,7 @@ function saveSettings() {
             scale: Math.round(params.tune_scale),
           },
       trim: song.trim,
+      cuts: song.cuts?.length ? song.cuts : undefined,
       mix: Object.fromEntries(SONG_MIX.map((k) => [k, params[k] ?? DEFAULT_PARAMS[k]])),
       backing: pendingBacking.get(song.meta.id) ?? libraryEntry(song.meta.id)?.settings?.backing,
     },
@@ -1209,6 +1405,7 @@ useStore.subscribe((s, prev) => {
     song.info.tempo !== was.info?.tempo ||
     song.keyAuto !== was.keyAuto ||
     song.trim !== was.trim ||
+    song.cuts !== was.cuts ||
     SONG_MIX.some((k) => s.params[k] !== prev.params[k]) ||
     (!song.keyAuto &&
       (s.params.tune_key !== prev.params.tune_key ||
@@ -1367,6 +1564,90 @@ export function fixWord(li: number, k: number, text: string) {
       lines: withFixes(song.meta.id, song.lyrics.lines!),
     },
   });
+}
+
+/** The open song's line flagged by `issue` (same text, near its time), or -1. */
+export function issueLine(issue: LyricIssue): number {
+  const lines = st().song?.lyrics.lines ?? [];
+  return lines.findIndex((l) => l.text === issue.text && Math.abs(l.start - issue.start) < 1.5);
+}
+
+/**
+ * Move line `li` of the open song `dt` seconds (all its words), for a line
+ * the fit placed a little early or late. Kept with the fitted lyrics, so it
+ * stays; its warning (if any) moves with it.
+ */
+export function nudgeLine(li: number, dt: number) {
+  const song = st().song;
+  const line = song?.lyrics.lines?.[li];
+  if (!song || !line) return;
+  const id = song.meta.id;
+  const shift = (l: Line): Line => ({
+    ...l,
+    start: l.start + dt,
+    end: l.end + dt,
+    words: l.words.map((w) => ({ ...w, start: w.start + dt, end: w.end + dt })),
+    ...(l.base ? { base: l.base.map((w) => ({ ...w, start: w.start + dt, end: w.end + dt })) } : {}),
+  });
+  const aligned = libraryEntry(id)?.aligned;
+  if (aligned) {
+    // The saved line: the same one before corrections (its original text), at the same time.
+    const key = line.orig ?? line.text;
+    const j = aligned.lines.findIndex((l) => (l.orig ?? l.text) === key && Math.abs(l.start - line.start) < 0.05);
+    const lines = aligned.lines.slice();
+    if (j >= 0) lines[j] = shift(lines[j]);
+    const issues = aligned.issues?.map((it) => (it.text === line.text && Math.abs(it.start - line.start) < 1.5 ? { ...it, start: it.start + dt } : it));
+    saveToLibrary(id, { aligned: { ...aligned, lines, issues } });
+  }
+  const lines = song.lyrics.lines!.slice();
+  lines[li] = shift(line);
+  st().patchSong({ lyrics: { ...song.lyrics, lines } });
+}
+
+/**
+ * Give the words of line `li` of the open song new times (`times[i]` for
+ * `words[i]`). With `save`, they are kept with the fitted lyrics (a word
+ * split by a correction gives its original word the span of its pieces);
+ * without, only the stage has them (for hearing them before saving).
+ */
+export function retimeWords(li: number, times: { start: number; end: number }[], save: boolean) {
+  const song = st().song;
+  const line = song?.lyrics.lines?.[li];
+  if (!song || !line || times.length !== line.words.length) return;
+  const words = line.words.map((w, i) => ({ ...w, start: times[i].start, end: times[i].end }));
+  const moved: Line = { ...line, words, start: words[0].start, end: words[words.length - 1].end };
+  if (save) {
+    const id = song.meta.id;
+    const aligned = libraryEntry(id)?.aligned;
+    const key = line.orig ?? line.text;
+    const j = aligned ? aligned.lines.findIndex((l) => (l.orig ?? l.text) === key && Math.abs(l.start - line.start) < 0.05) : -1;
+    if (aligned && j >= 0) {
+      const old = aligned.lines[j];
+      const span = (k: number) => {
+        const of = words.filter((w, i) => (w.src ?? i) === k);
+        return of.length ? { start: Math.min(...of.map((w) => w.start)), end: Math.max(...of.map((w) => w.end)) } : null;
+      };
+      const ws = old.words.map((w, k) => ({ ...w, ...(span(k) ?? {}) }));
+      const lines = aligned.lines.slice();
+      lines[j] = { ...old, words: ws, start: ws[0]?.start ?? old.start, end: ws[ws.length - 1]?.end ?? old.end };
+      const issues = aligned.issues?.filter((it) => !(it.text === line.text && Math.abs(it.start - line.start) < 1.5));
+      saveToLibrary(id, { aligned: { ...aligned, lines, issues } });
+    }
+  }
+  const lines = song.lyrics.lines!.slice();
+  lines[li] = moved;
+  st().patchSong({ lyrics: { ...song.lyrics, lines } });
+}
+
+/** The user checked a flagged line and it is right: drop its warning. */
+export function dismissIssue(issue: LyricIssue) {
+  const song = st().song;
+  const aligned = song && libraryEntry(song.meta.id)?.aligned;
+  if (!song || !aligned) return;
+  const issues = (aligned.issues ?? []).filter((it) => !(it.text === issue.text && Math.abs(it.start - issue.start) < 0.01));
+  saveToLibrary(song.meta.id, { aligned: { ...aligned, issues } });
+  // Re-render what reads the warnings (the stage's ⚠, this list).
+  st().patchSong({ lyrics: { ...song.lyrics, lines: song.lyrics.lines?.slice() ?? null } });
 }
 
 /**

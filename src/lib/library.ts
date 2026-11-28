@@ -16,6 +16,8 @@ export interface SongSettings {
   key?: { tonic: number; scale: number };
   /** Seconds skipped at the start and end of the recording. */
   trim?: { start: number; end: number };
+  /** Passages skipped in the middle of the song. */
+  cuts?: { start: number; end: number }[];
   /** This song's mix: backing track, guide vocal, harmony and original-singer levels. */
   mix?: Record<string, number>;
   /** This song's automatic harmony (scale steps, empty = off) and its style. */
@@ -28,6 +30,8 @@ export interface ExportPrefs {
   style: "scroll" | "classic" | "subtitle";
   backdrop: "video" | "artwork" | "plain" | "image";
   fps: 30 | 25;
+  /** How much of the original singer's vocal the video keeps, 0–100 % (0: karaoke). */
+  vocal?: number;
   /** This song's own background picture (a copy in the cache). */
   image?: string;
 }

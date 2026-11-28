@@ -1041,8 +1041,9 @@ async fn transcribe_vocal(
     let key = format!("{source}.{}", digest.iter().take(4).map(|b| format!("{b:02x}")).collect::<String>());
     let job = job(&state.heard_jobs, &key);
     job.replay(&app, "transcribe://progress", &source);
-    // "heard2": since chunks Whisper fills with an invention are heard again.
-    let file = state.dirs.stems.join(format!("{key}.heard2.json"));
+    // "heard2": since chunks Whisper fills with an invention are heard again;
+    // "heard3": word times from DTW.
+    let file = state.dirs.stems.join(format!("{key}.heard3.json"));
     let tools_dir = state.dirs.tools.clone();
     let queue = state.lyric_queue.clone();
     let heard = job
@@ -1747,7 +1748,10 @@ async fn song_parts(
 /// The exported video's sound: the backing track as rendered (key, tempo),
 /// with the automatic harmony and the original singer's parts at the levels
 /// heard on stage. Interleaved stereo at the engine rate.
-fn export_mix(state: &AppState) -> Res<Vec<f32>> {
+/// The export's sound: the backing track as it plays, with the harmony and
+/// the original singer's parts at their levels, plus the original singer's
+/// whole vocal at `vocal` (0 = karaoke, 1 = as on the record).
+fn export_mix(state: &AppState, vocal: f32) -> Res<Vec<f32>> {
     if state.song.lock().unwrap().separating.is_some() {
         return Err("Đợi tách giọng xong rồi mới xuất video được.".into());
     }
@@ -1758,6 +1762,8 @@ fn export_mix(state: &AppState) -> Res<Vec<f32>> {
     let backing = track.backing.as_ref().map(|b| b.ready()).filter(|_| level > 0.0).unwrap_or(&[]);
     let lead_level = p.lead.get().clamp(0.0, 1.5) / p.instrumental.get().max(0.05);
     let lead = track.lead.as_ref().map(|b| b.ready()).filter(|_| lead_level > 0.0).unwrap_or(&[]);
+    let vocal = if vocal.is_finite() { vocal.clamp(0.0, 1.0) } else { 0.0 };
+    let guide = track.guide.as_ref().map(|b| b.ready()).filter(|_| vocal > 0.0).unwrap_or(&[]);
     let offset = track.guide_offset * 2;
     Ok(samples
         .iter()
@@ -1766,14 +1772,72 @@ fn export_mix(state: &AppState) -> Res<Vec<f32>> {
             let j = usize::try_from(i as i64 - offset).ok();
             let h = j.and_then(|j| backing.get(j)).copied().unwrap_or(0.0);
             let l = j.and_then(|j| lead.get(j)).copied().unwrap_or(0.0);
-            x + h * level + l * lead_level
+            let g = j.and_then(|j| guide.get(j)).copied().unwrap_or(0.0);
+            x + h * level + l * lead_level + g * vocal
         })
         .collect())
 }
 
+/// The stretches of a `total`-frame track an export keeps: between the
+/// trims (seconds cut at either end), minus the skipped `cuts` (seconds of
+/// the track), as [from, to) frames in order. Never empty.
+fn kept_ranges(total: usize, sr: u32, trim_start: f64, trim_end: f64, cuts: &[[f64; 2]]) -> Vec<(usize, usize)> {
+    let at = |t: f64| ((t.max(0.0) * sr as f64).round() as usize).min(total);
+    let first = at(trim_start);
+    let last = total.saturating_sub(at(trim_end)).max(first);
+    let mut cuts: Vec<(usize, usize)> = cuts.iter().map(|c| (at(c[0]), at(c[1]))).filter(|c| c.1 > c.0).collect();
+    cuts.sort();
+    let mut out = Vec::new();
+    let mut from = first;
+    for (a, b) in cuts {
+        if a > from {
+            out.push((from, a.min(last)));
+        }
+        from = from.max(b);
+        if from >= last {
+            break;
+        }
+    }
+    if from < last {
+        out.push((from, last));
+    }
+    out.retain(|r| r.1 > r.0);
+    if out.is_empty() {
+        out.push((first, last));
+    }
+    out
+}
+
+/// The first frame the start trim keeps.
+fn first_trim(total: usize, sr: u32, trim_start: f64) -> usize {
+    ((trim_start.max(0.0) * sr as f64).round() as usize).min(total)
+}
+
+/// The kept stretches of an interleaved stereo `mix` joined, each join
+/// faded out and in over 15 ms so a cut doesn't click.
+fn join_ranges(mix: &[f32], sr: u32, ranges: &[(usize, usize)]) -> Vec<f32> {
+    let fade = (sr as usize * 15 / 1000).max(1);
+    let mut out = Vec::with_capacity(ranges.iter().map(|r| r.1 - r.0).sum::<usize>() * 2);
+    for (k, &(a, b)) in ranges.iter().enumerate() {
+        let n = b - a;
+        for i in 0..n {
+            let mut g = 1.0;
+            if k > 0 && i < fade {
+                g = i as f32 / fade as f32;
+            }
+            if k + 1 < ranges.len() && n - i <= fade {
+                g = g.min((n - i - 1) as f32 / fade as f32);
+            }
+            out.push(mix[2 * (a + i)] * g);
+            out.push(mix[2 * (a + i) + 1] * g);
+        }
+    }
+    out
+}
+
 #[tauri::command]
-fn export_audio(state: State<'_, AppState>) -> Res<tauri::ipc::Response> {
-    let mix = export_mix(&state)?;
+fn export_audio(state: State<'_, AppState>, vocal: Option<f32>) -> Res<tauri::ipc::Response> {
+    let mix = export_mix(&state, vocal.unwrap_or(0.0))?;
     let mut bytes = Vec::with_capacity(4 + mix.len() * 4);
     bytes.extend_from_slice(&state.engine.sample_rate().to_le_bytes());
     for x in mix {
@@ -1814,6 +1878,9 @@ struct ExportSound {
     /// Frames skipped at the start (the start trim) and kept.
     first: usize,
     frames: usize,
+    /// The kept stretches of the rendered track, as [from, to) frames, in
+    /// order (one unless passages are skipped): the export's clock.
+    segments: Vec<(usize, usize)>,
     /// Whether the GPU encodes (the CPU is then free for drawing frames).
     hardware: bool,
 }
@@ -2010,7 +2077,9 @@ fn vaapi_device() -> Option<&'static str> {
 /// second, at what tempo), a short loop played over and over, or only the
 /// still backdrop.
 enum Under<'a> {
-    Video(&'a Path, f64, f64),
+    /// Path, from which second, tempo, and the passages skipped (seconds of
+    /// the video from that second).
+    Video(&'a Path, f64, f64, &'a [(f64, f64)]),
     Loop(&'a Path),
     Still,
     /// Frames arrive whole (lyrics laid on a still picture here): only encode.
@@ -2019,6 +2088,17 @@ enum Under<'a> {
 enum UnderKind {
     Composited,
     Other,
+}
+
+/// The filters that drop the skipped passages (`gaps`, seconds of the input)
+/// from a video and close them up; empty when nothing is skipped.
+fn skip_gaps(gaps: &[(f64, f64)]) -> String {
+    if gaps.is_empty() {
+        return String::new();
+    }
+    let drop: Vec<String> = gaps.iter().map(|(a, b)| format!("between(t\\,{a:.3}\\,{b:.3})")).collect();
+    let shift: Vec<String> = gaps.iter().map(|(a, b)| format!("gte(T\\,{b:.3})*{:.3}", b - a)).collect();
+    format!("select='not({})',setpts='PTS-({})/TB',", drop.join("+"), shift.join("+"))
 }
 
 /// The ffmpeg arguments that composite the export. Inputs: what lies
@@ -2064,13 +2144,14 @@ fn ffmpeg_args(
     }
     // Inputs in order; `lyrics` is the index of the frames' input.
     let (base, lyrics) = match under {
-        Under::Video(path, from, tempo) => {
+        Under::Video(path, from, tempo, gaps) => {
             add(&mut a, &["-ss", &format!("{:.3}", from.max(0.0)), "-i"]);
             a.push(path.as_os_str().to_owned());
             still(&mut a);
             // The video runs at the song's tempo, holding its last picture if it ends early.
             let graph = format!(
-                "[0:v]setpts=(PTS-STARTPTS)/{tempo:.6},fps={fps},{},tpad=stop_mode=clone:stop=-1[v];[v][1:v]overlay=format=auto[b];",
+                "[0:v]{}setpts=(PTS-STARTPTS)/{tempo:.6},fps={fps},{},tpad=stop_mode=clone:stop=-1[v];[v][1:v]overlay=format=auto[b];",
+                skip_gaps(gaps),
                 fit("lanczos")
             );
             (graph, 2)
@@ -2123,6 +2204,8 @@ fn video_ffmpeg_begin(
     video_from: f64,
     tempo: f64,
     ambient: Option<bool>,
+    cuts: Option<Vec<[f64; 2]>>,
+    vocal: Option<f32>,
 ) -> Res<ExportSound> {
     use std::process::{Command, Stdio};
     let part = checked_part(&state, &path)?;
@@ -2142,18 +2225,25 @@ fn video_ffmpeg_begin(
         }
         None => None,
     };
-    let mix = export_mix(&state)?;
+    let mix = export_mix(&state, vocal.unwrap_or(0.0))?;
     let sr = state.engine.sample_rate();
     let total = mix.len() / 2;
-    let first = ((trim_start.max(0.0) * sr as f64).round() as usize).min(total);
-    let last = total.saturating_sub((trim_end.max(0.0) * sr as f64).round() as usize).max(first);
+    let segments = kept_ranges(total, sr, trim_start, trim_end, cuts.as_deref().unwrap_or(&[]));
+    let (first, frames) = (segments[0].0, segments.iter().map(|r| r.1 - r.0).sum::<usize>());
     let wav = part.with_extension("part.wav");
-    audio::decode::write_wav(&wav, &mix[2 * first..2 * last], sr)?;
+    audio::decode::write_wav(&wav, &join_ranges(&mix, sr, &segments), sr)?;
     let log = std::fs::File::create(part.with_extension("part.log")).map_err(|e| e.to_string())?;
     let tempo = if tempo > 0.05 { tempo } else { 1.0 };
+    // A passage skipped right at the start moves where the video starts.
+    let video_from = if segments[0].0 > first_trim(total, sr, trim_start) { first as f64 / sr as f64 * tempo } else { video_from };
+    // The skipped passages in the video's own seconds from `video_from`.
+    let gaps: Vec<(f64, f64)> = segments
+        .windows(2)
+        .map(|w| ((w[0].1 - first) as f64 / sr as f64 * tempo, (w[1].0 - first) as f64 / sr as f64 * tempo))
+        .collect();
     let looped = part.with_extension("part.loop.mjpeg");
     let under = match (&video, ambient.unwrap_or(false)) {
-        (Some(v), _) => Under::Video(v, video_from, tempo),
+        (Some(v), _) => Under::Video(v, video_from, tempo, &gaps),
         (None, true) if looped.is_file() => Under::Loop(&looped),
         _ if still.is_some() => Under::Composited,
         _ => Under::Still,
@@ -2173,7 +2263,7 @@ fn video_ffmpeg_begin(
     }
     let composited = matches!(under_kind, UnderKind::Composited);
     *state.encoder_still.lock().unwrap() = if composited { still } else { None };
-    Ok(ExportSound { sample_rate: sr, first, frames: last - first, hardware: vaapi.is_some() })
+    Ok(ExportSound { sample_rate: sr, first, frames, segments, hardware: vaapi.is_some() })
 }
 
 /// One lyric frame for the running ffmpeg: the `x-rows` rows from row `x-y`
@@ -2288,22 +2378,34 @@ impl FastExport {
 /// `video_ffmpeg_backdrop`) and the sound; the frames come next as recorded
 /// canvas calls (`video_fast_chunk`).
 #[tauri::command]
-fn video_fast_begin(state: State<'_, AppState>, path: String, width: u32, height: u32, fps: u32, trim_start: f64, trim_end: f64) -> Res<ExportSound> {
+#[allow(clippy::too_many_arguments)]
+fn video_fast_begin(
+    state: State<'_, AppState>,
+    path: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    trim_start: f64,
+    trim_end: f64,
+    cuts: Option<Vec<[f64; 2]>>,
+    vocal: Option<f32>,
+) -> Res<ExportSound> {
     let part = checked_part(&state, &path)?;
     let still = std::fs::read(part.with_extension("part.bg.yuv")).map_err(|_| "Chưa có ảnh nền video".to_string())?;
     if width % 2 != 0 || height % 2 != 0 || still.len() != (width * height * 3 / 2) as usize {
         return Err("Ảnh nền không khớp khung hình".into());
     }
-    let mix = export_mix(&state)?;
+    let mix = export_mix(&state, vocal.unwrap_or(0.0))?;
     let sr = state.engine.sample_rate();
     let total = mix.len() / 2;
-    let first = ((trim_start.max(0.0) * sr as f64).round() as usize).min(total);
-    let last = total.saturating_sub((trim_end.max(0.0) * sr as f64).round() as usize).max(first);
+    let segments = kept_ranges(total, sr, trim_start, trim_end, cuts.as_deref().unwrap_or(&[]));
+    let (first, frames) = (segments[0].0, segments.iter().map(|r| r.1 - r.0).sum::<usize>());
+    let joined = join_ranges(&mix, sr, &segments);
     // The sound is written and encoded in the background while the frames
     // are recorded and drawn.
     let (wav, m4a) = (part.with_extension("part.wav"), part.with_extension("part.m4a"));
     let audio = std::thread::spawn(move || -> Res<std::process::Child> {
-        audio::decode::write_wav(&wav, &mix[2 * first..2 * last], sr)?;
+        audio::decode::write_wav(&wav, &joined, sr)?;
         fastvideo::encode_audio(&wav, &m4a).map_err(|e| format!("Không chạy được ffmpeg: {e}"))
     });
     state.fast_cancel.store(false, Relaxed);
@@ -2312,7 +2414,7 @@ fn video_fast_begin(state: State<'_, AppState>, path: String, width: u32, height
             let _ = a.kill();
         }
     }
-    Ok(ExportSound { sample_rate: sr, first, frames: last - first, hardware: false })
+    Ok(ExportSound { sample_rate: sr, first, frames, segments, hardware: false })
 }
 
 /// Recorded frames for the fast export (raw body, `x-path` header).
@@ -2827,5 +2929,45 @@ mod part_tests {
         assert_eq!(g[2005], 0.0, "nothing after the part ends");
         let kept = keep_parts(&[1.0; 10_000], sr, &[(1.0, 2.0)]);
         assert_eq!((kept[2 * 1500], kept[2 * 1500 + 1], kept[2 * 500]), (1.0, 1.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::{join_ranges, kept_ranges, skip_gaps};
+
+    /// Trims at both ends, skipped passages in between (out of order,
+    /// overlapping, past the end) leave the stretches in between.
+    #[test]
+    fn keeps_what_is_not_skipped() {
+        // 100 frames at 10 frames/s: 10 s.
+        assert_eq!(kept_ranges(100, 10, 0.0, 0.0, &[]), vec![(0, 100)]);
+        assert_eq!(kept_ranges(100, 10, 1.0, 2.0, &[]), vec![(10, 80)]);
+        assert_eq!(kept_ranges(100, 10, 1.0, 0.0, &[[6.0, 7.0], [3.0, 4.0]]), vec![(10, 30), (40, 60), (70, 100)]);
+        assert_eq!(kept_ranges(100, 10, 0.0, 0.0, &[[3.0, 5.0], [4.0, 6.0]]), vec![(0, 30), (60, 100)]);
+        // Outside the trims, or everything: as if not skipped.
+        assert_eq!(kept_ranges(100, 10, 2.0, 2.0, &[[0.0, 1.0], [9.0, 10.0]]), vec![(20, 80)]);
+        assert_eq!(kept_ranges(100, 10, 0.0, 0.0, &[[0.0, 10.0]]), vec![(0, 100)]);
+    }
+
+    #[test]
+    fn joins_with_short_fades() {
+        let mix = vec![1.0f32; 2 * 4000];
+        let out = join_ranges(&mix, 1000, &[(0, 1000), (2000, 3000)]);
+        assert_eq!(out.len(), 2 * 2000);
+        assert_eq!(out[0], 1.0, "no fade at the very start");
+        assert_eq!(out[2 * 999], 0.0, "faded out before the join");
+        assert_eq!(out[2 * 1000], 0.0, "faded in after it");
+        assert_eq!(out[2 * 1500], 1.0);
+        assert_eq!(out[2 * 1999], 1.0, "no fade at the very end");
+    }
+
+    #[test]
+    fn video_filter_drops_and_closes_gaps() {
+        assert_eq!(skip_gaps(&[]), "");
+        assert_eq!(
+            skip_gaps(&[(2.0, 5.0)]),
+            "select='not(between(t\\,2.000\\,5.000))',setpts='PTS-(gte(T\\,5.000)*3.000)/TB',"
+        );
     }
 }

@@ -14,8 +14,14 @@ import type { Line, Word } from "./lrc";
  * alignment then drops it unless it can hear it.
  */
 
-/** Whisper must be at least this sure to overrule the published lyrics. */
-const TRUST = 0.5;
+/**
+ * Whisper must be at least this sure to overrule the published lyrics (and
+ * then only where the aligner agrees). At 0.53 it heard "ngủ" for "uống"
+ * and "cô em" for "của em", where the same song has "Uống" heard at 0.84.
+ */
+const TRUST = 0.8;
+/** Words outside every published line this unsure are dropped. */
+const OUTSIDE_MIN_P = 0.5;
 /** Words only Whisper heard are considered only when it is this sure. */
 const EXTRA_TRUST = 0.8;
 /** Below this share of the LRC recognised, Whisper is too unreliable to use. */
@@ -26,7 +32,12 @@ const MIN_AGREEMENT = 0.35;
  * the aligner hears it); `alt` is the other side's word where Whisper and
  * the LRC disagree outright, for the aligner to choose between.
  */
-export type MergedWord = Word & { heard?: boolean; alt?: string };
+export type MergedWord = Word & {
+  heard?: boolean;
+  alt?: string;
+  /** `alt` is the published word (the text is what Whisper heard instead). */
+  altPublished?: boolean;
+};
 
 /**
  * A lyric line. `alts` are other LRC lines the heard words match almost as
@@ -133,6 +144,7 @@ interface Out {
   line: string;
   heard: boolean;
   alt?: string;
+  altPublished?: boolean;
   /** On a line's first word: the whole line as other LRC lines. */
   altLines?: Out[][];
   /** When Whisper heard it (seconds), for words it heard. */
@@ -163,23 +175,17 @@ function lineWords(ref: string[], seg: Hw[], ops: Op[], key: string): Out[] {
     }
     // A look-alike is Whisper misspelling the LRC word. A different word
     // is either the singer's change ("Tìm" sung as "Gặp") or a mishearing
-    // ("quay" for "ngoảnh"); the aligner hears which fits the vocal.
-    if (similarity(ref[o.a], w.text) > 0)
+    // ("quay" for "ngoảnh"). Heard clearly, the aligner hears which fits
+    // the vocal; heard unsure, it is a mishearing ("Bông" at 0.29 for "Bấm").
+    if (similarity(ref[o.a], w.text) > 0 || w.p < TRUST)
       out.push({ text: ref[o.a], line: key, heard: true, at: w.at });
-    else if (w.p >= TRUST)
+    else
       out.push({
         text: w.text,
         line: key,
         heard: true,
         alt: ref[o.a],
-        at: w.at,
-      });
-    else
-      out.push({
-        text: ref[o.a],
-        line: key,
-        heard: true,
-        alt: w.text,
+        altPublished: true,
         at: w.at,
       });
   }
@@ -217,15 +223,24 @@ function pairUp(ops: Op[]): Op[] {
 }
 
 /** Share of words two lines have in common (Dice), and their alignment. */
+/** Below this a word pair counts for nothing in a line match. */
+const PARTIAL_SIM = 0.3;
+
 function lineMatch(
   ref: string[],
   words: string[],
 ): { score: number; ops: Op[] } {
   const ops = alignWords(ref, words);
-  const same = ops.filter(
-    (o) =>
-      o.a !== null && o.b !== null && similarity(ref[o.a], words[o.b]) >= 0.5,
-  ).length;
+  // Near-homophones count in part: Whisper's "chia với dạng người" for
+  // "chiếc váy rạng ngời" is that line (each pair 0.33–0.48), not three
+  // words of it and a new line of two.
+  let same = 0;
+  for (const o of ops) {
+    if (o.a === null || o.b === null) continue;
+    const s = similarity(ref[o.a], words[o.b]);
+    if (s >= 0.5) same += 1;
+    else if (s >= PARTIAL_SIM) same += s;
+  }
   return { score: (2 * same) / (ref.length + words.length), ops };
 }
 
@@ -455,8 +470,11 @@ export function mergeLyrics(
   parts.forEach((part, i) => {
     if (part.line < 0) {
       // Not in the published lyrics: something the singer adds, or Whisper
-      // inventing. Kept (marked when doubtful) for the singer to correct.
+      // inventing. Kept (marked when doubtful) for the singer to correct,
+      // unless Whisper itself hardly believes it: "á á á" at p 0.19–0.46
+      // over the held end of "xa".
       const w = B[part.from];
+      if (w.p < OUTSIDE_MIN_P) return;
       out.push({
         text: w.text,
         line: `h${w.seg}`,
@@ -613,6 +631,7 @@ function toLines(words: Out[]): MergedLine[] {
     const word: MergedWord = { text: w.text, start: 0, end: 0 };
     if (!w.heard) word.heard = false;
     if (w.alt) word.alt = w.alt;
+    if (w.altPublished) word.altPublished = true;
     if (w.unsure) word.unsure = true;
     return word;
   };
